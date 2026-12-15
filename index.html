@@ -79,6 +79,8 @@
   <button class="btn" id="ovResume">계속하기</button>
   <div class="row" style="margin:6px 0"><label for="bonus2">나만의 선수 보너스</label><input type="checkbox" id="bonus2"></div>
   <div class="row" style="margin:6px 0"><label for="tiltOn">기울기 조작<small>스마트 방식 타격에서 기기를 기울여 타격 위치를 옮겨요</small></label><input type="checkbox" id="tiltOn"></div>
+  <button class="btn ghost" id="tiltAsk">기울기 권한 허용하기</button>
+  <div id="tiltState" style="font-size:12px;opacity:.75;margin:2px 0 8px"></div>
   <div class="row" style="margin:6px 0"><label for="tiltInv">기울기 위아래 반대로</label><input type="checkbox" id="tiltInv"></div>
   <div class="row" style="margin:6px 0"><label for="perfOn">속도 표시</label><input type="checkbox" id="perfOn"></div>
   <button class="btn ghost" id="ovSound">소리 끄기</button>
@@ -289,7 +291,7 @@ function resume() {
 /* ---------- input: single pointer like MotionEvent of the first finger ---------- */
 let activeId = null;
 const ev = (a, x, y) => { if (!game || !running) return; try { game.touch(a, x, y); } catch (e) { crash(e); } };
-cv.addEventListener('pointerdown', e => { e.preventDefault(); audio.unlock(); askTilt(); if (activeId !== null) return; activeId = e.pointerId; try { cv.setPointerCapture(e.pointerId); } catch (_) {} ev(0, ...toGame(e)); });
+cv.addEventListener('pointerdown', e => { e.preventDefault(); audio.unlock(); if (activeId !== null) return; activeId = e.pointerId; try { cv.setPointerCapture(e.pointerId); } catch (_) {} ev(0, ...toGame(e)); });
 cv.addEventListener('pointermove', e => { if (e.pointerId !== activeId) return; e.preventDefault(); ev(2, ...toGame(e)); });
 const up = e => { if (e.pointerId !== activeId) return; activeId = null; ev(1, ...toGame(e)); };
 cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', up);
@@ -352,17 +354,30 @@ const tilt = { on: pref('bs.tilt', true), inv: pref('bs.tiltInv', false), asked:
 $('tiltOn').checked = tilt.on; $('tiltInv').checked = tilt.inv;
 $('tiltOn').addEventListener('change', e => { tilt.on = e.target.checked; setPref('bs.tilt', tilt.on); if (tilt.on) askTilt(); });
 $('tiltInv').addEventListener('change', e => { tilt.inv = e.target.checked; setPref('bs.tiltInv', tilt.inv); });
-function askTilt() {                       // iOS asks for motion access; it must come from a tap
-  if (tilt.asked || !tilt.on) return; tilt.asked = true;
+function tiltState(t) { const el = $('tiltState'); if (el) el.textContent = '기울기 상태: ' + t; }
+// iOS only shows the motion prompt when asked from a real tap: touchend / pointerup / click.
+// (A touch pointerdown does not count as a tap on iOS, so the old version was silently refused.)
+function askTilt(force) {
+  if (!tilt.on || tilt.ok || tilt.busy) return;
+  if (tilt.asked && !force) return;
   const D = window.DeviceOrientationEvent;
-  if (D && typeof D.requestPermission === 'function') {
-    D.requestPermission().then(st => { tilt.ok = st === 'granted'; if (!tilt.ok) toast('기울기 권한이 없어서 기울기 조작을 쓸 수 없어요. 설정 > Safari > 동작 및 방향 접근을 켜 주세요.', 5000); }).catch(() => { tilt.asked = false; });
-  } else tilt.ok = true;
+  if (!D) { tiltState('이 기기/브라우저는 기울기를 지원하지 않아요'); return; }
+  if (typeof D.requestPermission !== 'function') { tilt.ok = true; tiltState('사용 가능'); return; }
+  tilt.busy = true;
+  let p; try { p = D.requestPermission(); } catch (e) { tilt.busy = false; tiltState('요청 실패: ' + e.message); return; }
+  Promise.resolve(p).then(st => {
+    tilt.busy = false; tilt.asked = true;
+    if (st === 'granted') { tilt.ok = true; tiltState('허용됨'); toast('기울기 조작을 쓸 수 있어요.', 2000); }
+    else { tiltState('거부됨'); toast('기울기 권한이 거부돼 있어요. 홈 화면 아이콘을 지우고 다시 추가하거나, 설정 > 앱 > Safari > 고급 > 웹사이트 데이터에서 이 사이트를 지운 뒤 다시 허용해 주세요.', 7000); }
+  }).catch(e => { tilt.busy = false; tiltState('요청 실패 (화면을 한 번 더 눌러 주세요)'); });
 }
+for (const t of ['touchend', 'pointerup', 'click']) document.addEventListener(t, () => askTilt(), { capture: true, passive: true });
+$('tiltAsk').addEventListener('click', () => { if (!tilt.on) { tilt.on = true; $('tiltOn').checked = true; setPref('bs.tilt', true); } if (tilt.ok) { tiltState('허용됨'); toast('이미 허용돼 있어요.', 1500); } else askTilt(true); });
+tiltState(window.DeviceOrientationEvent ? (typeof DeviceOrientationEvent.requestPermission === 'function' ? '아직 허용 안 됨 (화면을 누르면 허용 창이 떠요)' : '사용 가능') : '지원 안 됨');
 const DEG = 180 / Math.PI;
 function onTiltSample(e) {
   if (!game || !tilt.on || e.beta == null || e.gamma == null) return;
-  tilt.ok = true;
+  if (!tilt.ok) { tilt.ok = true; tiltState('허용됨'); }
   const b = e.beta / DEG, g = e.gamma / DEG;
   const up = [-Math.cos(b) * Math.sin(g), Math.sin(b), Math.cos(b) * Math.cos(g)];   // "up" in device axes
   let ang = typeof window.orientation === 'number' ? window.orientation : (screen.orientation ? -screen.orientation.angle : 0);
