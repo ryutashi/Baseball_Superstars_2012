@@ -371,7 +371,9 @@ function askTilt(force) {
     else { tiltState('거부됨'); toast('기울기 권한이 거부돼 있어요. 홈 화면 아이콘을 지우고 다시 추가하거나, 설정 > 앱 > Safari > 고급 > 웹사이트 데이터에서 이 사이트를 지운 뒤 다시 허용해 주세요.', 7000); }
   }).catch(e => { tilt.busy = false; tiltState('요청 실패 (화면을 한 번 더 눌러 주세요)'); });
 }
-for (const t of ['touchend', 'pointerup', 'click']) document.addEventListener(t, () => askTilt(), { capture: true, passive: true });
+// Ask only from taps on the game screen once the game runs: asking on other taps would use up the tap
+// that iOS needs for the file picker and the buttons.
+for (const t of ['touchend', 'pointerup']) cv.addEventListener(t, () => { if (game) askTilt(); }, { passive: true });
 $('tiltAsk').addEventListener('click', () => { if (!tilt.on) { tilt.on = true; $('tiltOn').checked = true; setPref('bs.tilt', true); } if (tilt.ok) { tiltState('허용됨'); toast('이미 허용돼 있어요.', 1500); } else askTilt(true); });
 tiltState(window.DeviceOrientationEvent ? (typeof DeviceOrientationEvent.requestPermission === 'function' ? '아직 허용 안 됨 (화면을 누르면 허용 창이 떠요)' : '사용 가능') : '지원 안 됨');
 const DEG = 180 / Math.PI;
