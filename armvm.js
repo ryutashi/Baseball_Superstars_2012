@@ -259,7 +259,8 @@ P.call = function (fn, args) {
   r[13] = sp; r[14] = this.retMagic | 1;
   r[15] = fn & ~1; this.thumb = fn & 1;
   this.depth++;
-  try { this.run(); } finally { this.depth--; }
+  const sl = this.stepLimit, itSaved = this.it; this.stepLimit = 0; this.it = 0;   // a nested call always runs to completion, outside any IT block
+  try { this.run(); } finally { this.depth--; this.stepLimit = sl; this.it = itSaved; }
   const res = r[0], res1 = r[1];
   if (saved) { r.set(saved.r); this.N = saved.N; this.Z = saved.Z; this.C = saved.C; this.V = saved.V; this.thumb = saved.thumb; }
   this.ret1 = res1;

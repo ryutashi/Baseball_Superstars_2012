@@ -14,7 +14,7 @@ const EXTRA = [
 ];
 function installBlitHLE(vm, opts = {}) {
   const stats = { calls: 0, verified: 0, mismatches: 0, per: {}, verify: !!opts.verify };
-  const m8 = vm.m8, r = vm.r;
+  const m8 = vm.m8, r = vm.r, m16 = vm.m16;
   const u16 = a => m8[a] | (m8[a + 1] << 8);
   const u32 = a => (m8[a] | (m8[a + 1] << 8) | (m8[a + 2] << 16) | (m8[a + 3] << 24)) >>> 0;
   const w16 = (a, v) => { m8[a] = v; m8[a + 1] = v >> 8; };
@@ -133,6 +133,84 @@ function installBlitHLE(vm, opts = {}) {
            (((((s >>> 5) & 63) * a + ((d >>> 5) & 63) * ia) >>> 3) & ~0x1f) |
            (((s & 31) * a + (d & 31) * ia) >>> 8);
   };
+  // one visible span of n pixels: destination d (step dx pixels), source q (step ps bytes), alpha plane at a
+  const span = (op, d, q, a, n, dx, ps, pal8, pal, k, scale) => {
+    const fast = (d & 1) === 0 && (pal8 ? (pal & 1) === 0 : (q & 1) === 0);
+    if (!fast) {                                                     // unaligned (never seen in practice)
+      for (let i = 0; i < n; i++) {
+        const s = pal8 ? u16(pal + 2 * m8[q]) : u16(q);
+        w16(d, pixel(op, s, u16(d), m8[a], k, scale));
+        d = (d + 2 * dx) >>> 0; q += ps; a++;
+      }
+      return;
+    }
+    let di = d >>> 1; const pb = pal >>> 1;
+    if (op === 'COPY') {
+      if (!pal8) {
+        if (ps === 0) {                                              // run of one colour
+          const v = m16[q >>> 1];
+          if (dx === 1) m16.fill(v, di, di + n); else m16.fill(v, di - n + 1, di + 1);
+        } else if (dx === 1 && ((q >>> 1) + n <= di || di + n <= (q >>> 1))) m16.copyWithin(di, q >>> 1, (q >>> 1) + n);
+        else if (dx === 1) { let qi = q >>> 1; for (let i = 0; i < n; i++) m16[di++] = m16[qi++]; }
+        else { let qi = q >>> 1; for (let i = 0; i < n; i++) { m16[di] = m16[qi++]; di--; } }
+      } else if (ps === 0) {
+        const v = m16[pb + m8[q]];
+        if (dx === 1) m16.fill(v, di, di + n); else m16.fill(v, di - n + 1, di + 1);
+      } else { for (let i = 0; i < n; i++) { m16[di] = m16[pb + m8[q]]; di += dx; q += ps; } }
+      return;
+    }
+    if (op === 'ALPHA') {
+      for (let i = 0; i < n; i++) {
+        const s = pal8 ? m16[pb + m8[q]] : m16[q >>> 1], dd = m16[di], al = m8[a], ia = 255 - al;
+        m16[di] = ((((s >>> 11) * al + (dd >>> 11) * ia) & ~0xff) << 3) |
+                  (((((s >>> 5) & 63) * al + ((dd >>> 5) & 63) * ia) >>> 3) & ~0x1f) |
+                  (((s & 31) * al + (dd & 31) * ia) >>> 8);
+        di += dx; q += ps; a++;
+      }
+      return;
+    }
+    if (op === 'BLEND16' && k === 7) {
+      for (let i = 0; i < n; i++) {
+        const s = pal8 ? m16[pb + m8[q]] : m16[q >>> 1], dd = m16[di];
+        m16[di] = ((dd & 0xf7de) >>> 1) + ((s & 0xf7de) >>> 1);
+        di += dx; q += ps;
+      }
+      return;
+    }
+    for (let i = 0; i < n; i++) {
+      const s = pal8 ? m16[pb + m8[q]] : m16[q >>> 1];
+      m16[di] = pixel(op, s, m16[di], m8[a], k, scale);
+      di += dx; q += ps; a++;
+    }
+  };
+  const pixel = (op, s, d, al, k, scale) => {
+    switch (op) {
+      case 'COPY': return s;
+      case 'BLEND16': return k === 7 ? ((d & 0xf7de) >>> 1) + ((s & 0xf7de) >>> 1) : blendTab(k, d, s);
+      case 'ALPHA': return alphaMix(s, d, al);
+      case 'BLEND16A': return alphaMix(s, d, ((al * scale) >>> 8) & 0xff);
+      case 'DARKENA': {
+        const ia = 255 - al;
+        const R = (((s >>> 11) * al + (d >>> 11) * ia) << 3) & 0xf800, dR = d & 0xf800;
+        const Gc = ((((s >>> 5) & 63) * al + ((d >>> 5) & 63) * ia) >>> 3) & 0xffe0, dG = d & 0x7e0;
+        const B = (((s & 31) * al + (d & 31) * ia) >>> 8) & 0xffff, dB = d & 0x1f;
+        return (R < dR ? R : dR) | (Gc < dG ? Gc : dG) | (B < dB ? B : dB);
+      }
+      case 'ADD':
+        if (scale === 255) return (Math.min(31, (s >>> 11) + (d >>> 11)) << 11) | Math.min(0x7e0, (s & 0x7e0) + (d & 0x7e0)) | Math.min(31, (s & 31) + (d & 31));
+        return (Math.min(31, (((s >>> 11) * scale) >> 8) + (d >>> 11)) << 11) | (Math.min(63, ((d >>> 5) & 63) + ((((s >>> 5) & 63) * scale) >> 8)) << 5) |
+               Math.min(31, (d & 31) + (((s & 31) * scale) >> 8));
+      case 'DARKEN': return Math.min(s & 0xf800, d & 0xf800) | Math.min(s & 0x7e0, d & 0x7e0) | Math.min(s & 31, d & 31);
+      case 'ADDA': {
+        const a2 = ((al * scale) >>> 8) & 0xff;
+        const R = Math.min(31, (((s >>> 11) * a2) >>> 8) + (d >>> 11));
+        const Gc = Math.min(63, ((d >>> 5) & 63) + ((((s >>> 5) & 63) * a2) >>> 8));
+        const B = Math.min(31, (d & 31) + (((s & 31) * a2) >>> 8));
+        return (R << 11) | (Gc << 5) | B;
+      }
+    }
+    return s;
+  };
   const make = (spec) => () => {
     let dst = r[0] >>> 0, p = r[1] >>> 0; const src = p, pal = r[2] >>> 0, pitch = r[3] | 0;
     const sp = r[13] >>> 0; let si = 0;
@@ -179,48 +257,11 @@ function installBlitHLE(vm, opts = {}) {
         }
       }
       const ps = P8 ? 1 : PX ? step : 2 * step;
-      for (; cnt > 0; cnt--) {
-        if (!clip || (x >= xmin && x < xmax)) {
-          const s = (P8 || PX) ? u16(pal + 2 * m8[p]) : u16(p);
-          let v;
-          switch (op) {
-            case 'COPY': v = s; break;
-            case 'BLEND16': { const d = u16(dst); v = k === 7 ? ((d & 0xf7de) >>> 1) + ((s & 0xf7de) >>> 1) : blendTab(k, d, s); break; }
-            case 'ALPHA': v = alphaMix(s, u16(dst), m8[ap]); break;
-            case 'BLEND16A': v = alphaMix(s, u16(dst), ((m8[ap] * scale) >>> 8) & 0xff); break;
-            case 'DARKENA': {
-              const a = m8[ap], ia = 255 - a, d = u16(dst);
-              const R = (((s >>> 11) * a + (d >>> 11) * ia) << 3) & 0xf800, dR = d & 0xf800;
-              const Gc = ((((s >>> 5) & 63) * a + ((d >>> 5) & 63) * ia) >>> 3) & 0xffe0, dG = d & 0x7e0;
-              const B = (((s & 31) * a + (d & 31) * ia) >>> 8) & 0xffff, dB = d & 0x1f;
-              v = (R < dR ? R : dR) | (Gc < dG ? Gc : dG) | (B < dB ? B : dB); break;
-            }
-            case 'ADD': {
-              const d = u16(dst);
-              if (scale === 255) {
-                v = (Math.min(31, (s >>> 11) + (d >>> 11)) << 11) | Math.min(0x7e0, (s & 0x7e0) + (d & 0x7e0)) | Math.min(31, (s & 31) + (d & 31));
-              } else {
-                v = (Math.min(31, (((s >>> 11) * scale) >> 8) + (d >>> 11)) << 11) | (Math.min(63, ((d >>> 5) & 63) + ((((s >>> 5) & 63) * scale) >> 8)) << 5) |
-                    Math.min(31, (d & 31) + (((s & 31) * scale) >> 8));
-              }
-              break;
-            }
-            case 'DARKEN': {
-              const d = u16(dst);
-              v = Math.min(s & 0xf800, d & 0xf800) | Math.min(s & 0x7e0, d & 0x7e0) | Math.min(s & 31, d & 31); break;
-            }
-            case 'ADDA': {
-              const a = ((m8[ap] * scale) >>> 8) & 0xff, d = u16(dst);
-              const R = Math.min(31, (((s >>> 11) * a) >>> 8) + (d >>> 11));
-              const Gc = Math.min(63, ((d >>> 5) & 63) + ((((s >>> 5) & 63) * a) >>> 8));
-              const B = Math.min(31, (d & 31) + (((s & 31) * a) >>> 8));
-              v = (R << 11) | (Gc << 5) | B; break;
-            }
-          }
-          w16(dst, v);
-        }
-        dst = (dst + 2 * dx) >>> 0; p += ps; ap++; x++;
-      }
+      // visible part of this chunk: pixels i in [i0, i1) (the others only move the pointers)
+      let i0 = 0, i1 = cnt;
+      if (clip) { if (xmin - x > i0) i0 = xmin - x; if (xmax - x < i1) i1 = xmax - x; }
+      if (i0 < i1) span(op, (dst + 2 * dx * i0) >>> 0, (p + ps * i0) >>> 0, (ap + i0) >>> 0, i1 - i0, dx, ps, P8 || PX, pal, k, scale);
+      dst = (dst + 2 * dx * cnt) >>> 0; p += ps * cnt; ap += cnt; x += cnt; cnt = 0;
       if (!step) { if (PX) p += 1; else if (!P8) p += 2; }
     }
   };
@@ -245,18 +286,29 @@ function installBlitHLE(vm, opts = {}) {
   for (const name of (opts.all ? Object.keys(candidates) : opts.noextra ? [] : EXTRA)) if (candidates[name] && !fns[name]) G(name, candidates[name]);
   // Screen effects: fraction n/16 of a 565 colour as the game computes it (bit3:>>1, bit2:>>2, bit1:>>3, bit0:>>4)
   const frac = (v, n) => ((n & 8) ? (v & 0xf7de) >>> 1 : 0) + ((n & 4) ? (v & 0xe79c) >>> 2 : 0) + ((n & 2) ? (v & 0xc718) >>> 3 : 0) + ((n & 1) ? (v & 0x8610) >>> 4 : 0);
-  const screenLoop = (fn) => {
+  const fracLut = [];
+  const lutFor = (n) => { let t = fracLut[n]; if (!t) { t = fracLut[n] = new Uint16Array(65536); for (let v = 0; v < 65536; v++) t[v] = frac(v, n); } return t; };
+  // apply table t (and add c) to a w x h area; 16-bit typed-array access when aligned
+  const screenLoop = (t, c) => {
     let row = r[0] >>> 0; const pitch = (r[1] >> 1), w = r[2] | 0, h = r[3] | 0;
-    for (let j = 0; j < h; j++) { let q = row; for (let i = 0; i < w; i++) { w16(q, fn(u16(q))); q += 2; } row = (row + 2 * pitch) >>> 0; }
+    for (let j = 0; j < h; j++) {
+      if ((row & 1) === 0) { let q = row >>> 1; for (let i = 0; i < w; i++, q++) m16[q] = t[m16[q]] + c; }
+      else { let q = row; for (let i = 0; i < w; i++) { w16(q, t[u16(q)] + c); q += 2; } }
+      row = (row + 2 * pitch) >>> 0;
+    }
+  };
+  const screenFill = (v) => {
+    let row = r[0] >>> 0; const pitch = (r[1] >> 1), w = r[2] | 0, h = r[3] | 0;
+    for (let j = 0; j < h; j++) { let q = row; for (let i = 0; i < w; i++) { w16(q, v); q += 2; } row = (row + 2 * pitch) >>> 0; }
   };
   fns._Z19Screen_FADEOUT16_16Ptiiii = () => {
     const L = u32(r[13] >>> 0) >>> 0; if (L > 15) return;
-    screenLoop(d => frac(d, L));
+    screenLoop(lutFor(L), 0);
   };
   fns._Z20Screen_RGBBLEND16_16Ptiiiii = () => {
     const sp = r[13] >>> 0, col = u32(sp) | 0, L = u32(sp + 4) >>> 0; if (L > 15) return;
-    if (L === 15) screenLoop(() => col & 0xffff);
-    else { const cf = frac(col, L + 1); screenLoop(d => frac(d, 15 - L) + cf); }
+    if (L === 15) screenFill(col & 0xffff);
+    else { const cf = frac(col, L + 1); screenLoop(lutFor(15 - L), cf); }
   };
   G('_Z23DrawOP_COPY_Compress_16PtPhS_i', { fmt: 'P8', op: 'COPY' });
   G('_Z31DrawOP_COPY_ClippingCompress_16PtPhS_iiiii', { fmt: 'P8', op: 'COPY', clip: 1 });

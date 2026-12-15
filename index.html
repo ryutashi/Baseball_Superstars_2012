@@ -104,6 +104,7 @@
 <script src="blithle.js"></script>
 <script src="mybonus.js"></script>
 <script src="mathhle.js"></script>
+<script src="perfhle.js"></script>
 <script>
 {
 const $ = id => document.getElementById(id);
@@ -211,9 +212,53 @@ const audio = {
 };
 
 /* ---------- display ---------- */
-const cv = $('cv'), g2 = cv.getContext('2d'), img = g2.createImageData(800, 480), px32 = new Uint32Array(img.data.buffer);
-const lut = new Uint32Array(65536);
-for (let v = 0; v < 65536; v++) { const r = (v >> 11) * 255 / 31 | 0, g = ((v >> 5) & 63) * 255 / 63 | 0, b = (v & 31) * 255 / 31 | 0; lut[v] = 0xff000000 | b << 16 | g << 8 | r; }
+const cv = $('cv');
+/* The game draws 800x480 RGB565. WebGL takes that format as is (no per-pixel conversion in JavaScript);
+   the 2D canvas with a lookup table is the fallback. */
+const gfx = (() => {
+  let gl = null;
+  try { gl = cv.getContext('webgl', { alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: false, preserveDrawingBuffer: false }); } catch (e) {}
+  if (gl) {
+    const setup = () => {
+      const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+      const pr = gl.createProgram();
+      gl.attachShader(pr, sh(gl.VERTEX_SHADER, 'attribute vec2 p; varying vec2 t; void main(){ t = vec2((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5); gl_Position = vec4(p, 0.0, 1.0); }'));
+      gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, 'precision mediump float; varying vec2 t; uniform sampler2D s; void main(){ gl_FragColor = vec4(texture2D(s, t).rgb, 1.0); }'));
+      gl.linkProgram(pr); if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr));
+      gl.useProgram(pr);
+      const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+      const loc = gl.getAttribLocation(pr, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+      const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 2);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, 800, 480, 0, gl.RGB, gl.UNSIGNED_SHORT_5_6_5, null);
+      gl.viewport(0, 0, 800, 480);
+    };
+    try {
+      setup();
+      if (gl.getError() === gl.NO_ERROR) {
+        let lost = false;
+        cv.addEventListener('webglcontextlost', e => { e.preventDefault(); lost = true; });
+        cv.addEventListener('webglcontextrestored', () => { try { setup(); lost = false; } catch (e) {} });
+        return { kind: 'webgl', put(buf, off) {
+          if (lost) return;
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 800, 480, gl.RGB, gl.UNSIGNED_SHORT_5_6_5, new Uint16Array(buf, off, 384000));
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        } };
+      }
+    } catch (e) { console.warn('WebGL unavailable', e); }
+  }
+  const g2 = cv.getContext('2d'), img = g2.createImageData(800, 480), px32 = new Uint32Array(img.data.buffer);
+  const lut = new Uint32Array(65536);
+  for (let v = 0; v < 65536; v++) { const r = (v >> 11) * 255 / 31 | 0, g = ((v >> 5) & 63) * 255 / 63 | 0, b = (v & 31) * 255 / 31 | 0; lut[v] = 0xff000000 | b << 16 | g << 8 | r; }
+  return { kind: '2d', put(buf, off) {
+    const m16 = new Uint16Array(buf, off, 384000);
+    for (let i = 0; i < 384000; i++) px32[i] = lut[m16[i]];
+    g2.putImageData(img, 0, 0);
+  } };
+})();
 let game = null, zip = null, blit = null, bonus = null, running = false, raf = 0, last = 0, acc = 0, fatal = false, pendingIAP = false;
 let geo = { rot: false, s: 1, x: 0, y: 0 };
 
@@ -234,9 +279,8 @@ const toGame = e => {
 
 function draw() {
   const f = game.frameView(); if (!f || !f.fresh || f.w !== 800 || f.h !== 480) return;
-  const m16 = game.vm.m16, base = f.data >> 1;
-  for (let i = 0; i < 384000; i++) px32[i] = lut[m16[base + i]];
-  g2.putImageData(img, 0, 0);
+  if (f.data & 1) return;
+  gfx.put(game.vm.m16.buffer, f.data);
 }
 function loop(t) {
   if (!running) return;
@@ -447,6 +491,7 @@ async function boot(blob) {
     });
     blit = installBlitHLE(game.vm);
     window.__math = installMathHLE(game.vm, {});
+    window.__perf = installPerfHLE(game.vm, {});
     bonus = installMyBonus(game.vm, { enabled: bonusOn() });
     window.__bs = { game, blit, bonus };
     game.boot(800, 480);
