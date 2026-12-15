@@ -198,6 +198,51 @@ P.installLibgccHLE = function () {
   }
 };
 
+/* PLT bypass: every ARM PLT stub (add ip,pc,#; add ip,ip,#; ldr pc,[ip,#]!) is marked; a branch to it is sent to
+   its GOT target directly, and a Thumb BL/BLX that made the call is rewritten to call the target (no ip side effects
+   are relied on by AAPCS code). Saves 3 interpreted instructions per cross-module call. */
+P.enablePltBypass = function () {
+  const m32 = this.m32, end = Math.min(this.imageEnd >>> 0, this.memSize) & ~3;
+  this.pltGot = new Map(); let n = 0;
+  for (let a = 0; a + 12 <= end; a += 4) {
+    const w0 = m32[a >> 2], w1 = m32[(a >> 2) + 1], w2 = m32[(a >> 2) + 2];
+    if ((w0 & 0x0ffff000) === 0x028fc000 && (w1 & 0x0ffff000) === 0x028cc000 && (w2 & 0x0ffff000) === 0x05bcf000 && (w0 >>> 28) === 14) {
+      const rot = x => { const rr = ((x >> 8) & 15) * 2, v = x & 255; return rr ? ((v >>> rr) | (v << (32 - rr))) >>> 0 : v; };
+      const got = (a + 8 + rot(w0 & 0xfff) + rot(w1 & 0xfff) + (w2 & 0xfff)) >>> 0;
+      if (this.hleAt[a >> 1]) continue;              // never shadow an HLE
+      this.pltGot.set(a, got); this.hleAt[a >> 1] = 2; n++; a += 8;
+    }
+  }
+  this.pltPatched = 0;
+  return n;
+};
+P.pltTarget = function (stub, lr) {
+  const got = this.pltGot.get(stub), t = this.rd32(got) >>> 0;
+  if ((lr & 1) && !this.hleAt[(t & ~1) >> 1] && t < this.imageEnd) {
+    const site = (lr & ~1) - 4, m8 = this.m8;
+    const h1 = m8[site] | (m8[site + 1] << 8), h2 = m8[site + 2] | (m8[site + 3] << 8);
+    if ((h1 & 0xf800) === 0xf000 && (h2 & 0xc000) === 0xc000) {
+      const S = (h1 >> 10) & 1, J1 = (h2 >> 13) & 1, J2 = (h2 >> 11) & 1;
+      let off = (S << 24) | ((1 - (J1 ^ S)) << 23) | ((1 - (J2 ^ S)) << 22) | ((h1 & 0x3ff) << 12) | ((h2 & 0x7ff) << 1);
+      if (S) off -= 1 << 25;
+      const blx = (h2 & 0x1000) === 0;
+      const cur = blx ? ((site + 4) & ~3) + off : site + 4 + off;
+      if ((cur >>> 0) === stub) {
+        const toThumb = t & 1, dest = t & ~1;
+        const noff = toThumb ? dest - (site + 4) : dest - ((site + 4) & ~3);
+        if (noff >= -(1 << 24) && noff < (1 << 24) && (toThumb || (dest & 3) === 0)) {
+          const s2 = noff < 0 ? 1 : 0, i1 = (noff >> 23) & 1, i2 = (noff >> 22) & 1;
+          const j1 = (1 - i1) ^ s2, j2 = (1 - i2) ^ s2;
+          const n1 = 0xf000 | (s2 << 10) | ((noff >> 12) & 0x3ff);
+          const n2 = (toThumb ? 0xd000 : 0xc000) | (j1 << 13) | (j2 << 11) | ((noff >> 1) & (toThumb ? 0x7ff : 0x7fe));
+          m8[site] = n1; m8[site + 1] = n1 >> 8; m8[site + 2] = n2; m8[site + 3] = n2 >> 8;
+          this.pltPatched++;
+        }
+      }
+    }
+  }
+  return t;
+};
 P.setHLE = function (addr, fn) { addr &= ~1; this.hle.set(addr, fn); this.hleAt[addr >> 1] = 1; };
 
 /* ---------------------------------------------------------------- calling */
@@ -262,6 +307,10 @@ P.run = function () {
         self.hostCall(name);
         N = self.N; Z = self.Z; C = self.C; V = self.V;
         const lr = r[14] >>> 0; pc = lr & ~1; thumb = lr & 1; chk = true; continue;
+      }
+      if (hleAt[pc >> 1] === 2) {                       // PLT stub: go straight to the GOT target (and patch the call site)
+        const t = self.pltTarget(pc, r[14] >>> 0);
+        pc = t & ~1; thumb = t & 1; chk = true; continue;
       }
       if (hleAt[pc >> 1]) {
         self.N = N; self.Z = Z; self.C = C; self.V = V; r[15] = pc;

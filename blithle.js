@@ -3,7 +3,17 @@
    interpreter on the same input and compares the written memory. */
 'use strict';
 
+// candidate blitters confirmed equal to the original by test_blit.js (random inputs) and in-game verification
+const EXTRA = [
+  '_Z22DrawOP_ADD_Compress_16PtPhS_il', '_Z30DrawOP_ADD_ClippingCompress_16PtPhS_iiiiil', '_Z25DrawOP_ADD_Compress_16_ExPtPhS_il',
+  '_Z25DrawOP_ADD_Compress_16_16PtPhS_il', '_Z33DrawOP_ADD_ClippingCompress_16_16PtPhS_iiiiil', '_Z39DrawOP_ADD_ClippingCompress_16_16_AlphaPtPhS_iiiiil',
+  '_Z25DrawOP_DARKEN_Compress_16PtPhS_i', '_Z33DrawOP_DARKEN_ClippingCompress_16PtPhS_iiiii', '_Z28DrawOP_DARKEN_Compress_16_ExPtPhS_i',
+  '_Z28DrawOP_DARKEN_Compress_16_16PtPhS_i', '_Z36DrawOP_DARKEN_ClippingCompress_16_16PtPhS_iiiii', '_Z42DrawOP_DARKEN_ClippingCompress_16_16_AlphaPtPhS_iiiii',
+  '_Z32DrawOP_FLIP_Compress_16_16_AlphaPtPhS_il', '_Z40DrawOP_FLIP_ClippingCompress_16_16_AlphaPtPhS_iiiiil',
+  '_Z43DrawOP_BLEND16_ClippingCompress_16_16_AlphaPtPhS_iiiiil', '_Z29DrawOP_BLEND16_Compress_16_ExPtPhS_il',
+];
 function installBlitHLE(vm, opts = {}) {
+  const stats = { calls: 0, verified: 0, mismatches: 0, per: {}, verify: !!opts.verify };
   const m8 = vm.m8, r = vm.r;
   const u16 = a => m8[a] | (m8[a + 1] << 8);
   const u32 = a => (m8[a] | (m8[a + 1] << 8) | (m8[a + 2] << 16) | (m8[a + 3] << 24)) >>> 0;
@@ -130,7 +140,7 @@ function installBlitHLE(vm, opts = {}) {
     let xmin = 0, xmax = 0, ymin = 0, ymax = 0;
     if (spec.clip) { xmin = sa(); xmax = (xmin + sa()) | 0; ymin = sa(); ymax = (ymin + sa()) | 0; }
     let k = 0, scale = 0;
-    if (spec.op === 'ADDA') { const L = sa(); if (L === 0 || L >= 256) return; scale = L; }
+    if (spec.op === 'ADDA' || spec.op === 'ADD') { const L = sa(); if (L === 0 || L >= 256) return; scale = L; }
     if (spec.op === 'BLEND16' || spec.op === 'BLEND16A') {
       const L = sa(); if (L === 0 || L >= 16) return;
       k = L - 1; scale = ((k * 255) / 15) | 0;
@@ -185,6 +195,20 @@ function installBlitHLE(vm, opts = {}) {
               const B = (((s & 31) * a + (d & 31) * ia) >>> 8) & 0xffff, dB = d & 0x1f;
               v = (R < dR ? R : dR) | (Gc < dG ? Gc : dG) | (B < dB ? B : dB); break;
             }
+            case 'ADD': {
+              const d = u16(dst);
+              if (scale === 255) {
+                v = (Math.min(31, (s >>> 11) + (d >>> 11)) << 11) | Math.min(0x7e0, (s & 0x7e0) + (d & 0x7e0)) | Math.min(31, (s & 31) + (d & 31));
+              } else {
+                v = (Math.min(31, (((s >>> 11) * scale) >> 8) + (d >>> 11)) << 11) | (Math.min(63, ((d >>> 5) & 63) + ((((s >>> 5) & 63) * scale) >> 8)) << 5) |
+                    Math.min(31, (d & 31) + (((s & 31) * scale) >> 8));
+              }
+              break;
+            }
+            case 'DARKEN': {
+              const d = u16(dst);
+              v = Math.min(s & 0xf800, d & 0xf800) | Math.min(s & 0x7e0, d & 0x7e0) | Math.min(s & 31, d & 31); break;
+            }
             case 'ADDA': {
               const a = ((m8[ap] * scale) >>> 8) & 0xff, d = u16(dst);
               const R = Math.min(31, (((s >>> 11) * a) >>> 8) + (d >>> 11));
@@ -201,6 +225,24 @@ function installBlitHLE(vm, opts = {}) {
     }
   };
   const G = (name, spec) => { fns[name] = make(spec); };
+  // every DrawOP_* that the engine can express, parsed from the symbol name (enabled per name, see EXTRA below)
+  const candidates = {};
+  for (const name of Object.keys(vm.sym)) {
+    const m = /^_Z\d+DrawOP_([A-Z0-9]+)_(Clipping)?Compress_(16_16_Alpha|16_16|16_Ex|16)PtPhS_([a-z]+)$/.exec(name);
+    if (!m) continue;
+    let op = m[1], flip = 0;
+    if (op === 'FLIP') { op = 'COPY'; flip = 1; }
+    const fmt = { '16': 'P8', '16_Ex': 'P8X', '16_16': 'D16', '16_16_Alpha': 'D16A' }[m[3]];
+    const A = fmt === 'D16A';
+    const map = A ? { COPY: 'ALPHA', BLEND16: 'BLEND16A', ADD: 'ADDA', DARKEN: 'DARKENA' } : { COPY: 'COPY', BLEND16: 'BLEND16', ADD: 'ADD', DARKEN: 'DARKEN' };
+    if (!map[op]) continue;
+    const spec = { fmt, op: map[op], clip: m[2] ? 1 : 0, flip, sig: m[4] };
+    const want = 'i' + (spec.clip ? 'iiii' : '') + ((op === 'BLEND16' || op === 'ADD') ? 'l' : '') + (flip ? 'l' : '');
+    if (m[4] !== want) continue;
+    candidates[name] = spec;
+  }
+  stats.candidates = candidates;
+  for (const name of (opts.all ? Object.keys(candidates) : opts.noextra ? [] : EXTRA)) if (candidates[name] && !fns[name]) G(name, candidates[name]);
   // Screen effects: fraction n/16 of a 565 colour as the game computes it (bit3:>>1, bit2:>>2, bit1:>>3, bit0:>>4)
   const frac = (v, n) => ((n & 8) ? (v & 0xf7de) >>> 1 : 0) + ((n & 4) ? (v & 0xe79c) >>> 2 : 0) + ((n & 2) ? (v & 0xc718) >>> 3 : 0) + ((n & 1) ? (v & 0x8610) >>> 4 : 0);
   const screenLoop = (fn) => {
@@ -238,7 +280,34 @@ function installBlitHLE(vm, opts = {}) {
   G('_Z26DrawOP_BLEND16_Compress_16PtPhS_il', { fmt: 'P8', op: 'BLEND16' });
   G('_Z34DrawOP_BLEND16_ClippingCompress_16PtPhS_iiiiil', { fmt: 'P8', op: 'BLEND16', clip: 1 });
 
-  const stats = { calls: 0, verified: 0, mismatches: 0, per: {}, verify: !!opts.verify };
+  // *_Auto dispatchers: header -> function table (5 entries) or the plain _16 variant. Done in JS so the
+  // chosen blitter's HLE runs without interpreting the dispatcher.
+  const autos = {};
+  for (const name of Object.keys(vm.sym)) {
+    const m = /^_Z\d+DrawOP_(\w+?)_(Clipping)?Compress_16_AutoPtPhS_([a-z]+)$/.exec(name);
+    if (!m) continue;
+    const base = vm.sym[name] & ~1;
+    let table = 0;
+    for (let a = base; a < base + 0x60 && !table; a += 2) {
+      const h = u16(a), h2 = u16(a + 2), h3 = u16(a + 4), h4 = u16(a + 6);
+      if ((h & 0xf800) === 0x4800 && (h2 & 0xff78) === 0x4478 && ((h2 & 7) | ((h2 >> 4) & 8)) === ((h >> 8) & 7) && h3 === (0xf850 | ((h >> 8) & 7)) && (h4 & 0xfff0) === 0xc020) {
+        table = (u32(((a + 4) & ~3) + (h & 0xff) * 4) + a + 2 + 4) >>> 0;
+      }
+    }
+    const plain = name.replace(/^_Z\d+/, '').replace('_16_AutoPtPhS_', '_16PtPhS_');
+    const plainName = '_Z' + plain.indexOf('Pt') + plain;
+    const nargs = 3 + m[3].length;
+    if (!table || vm.sym[plainName] === undefined) continue;
+    const fallback = vm.sym[plainName];
+    autos[name] = () => {
+      const k = (0xfffd - u16(r[1] >>> 0)) & 0xffff;
+      const t = (k <= 4 ? u32(table + 4 * k) : fallback) >>> 0;
+      const hf = vm.hleAt[(t & ~1) >> 1] === 1 ? vm.hle.get(t & ~1) : null;
+      if (hf) hf(); else vm.call(t, vm.args(nargs));
+    };
+  }
+  stats.autos = Object.keys(autos).length;
+  if (opts.autos !== false) Object.assign(fns, autos);
   for (const [name, f] of Object.entries(fns)) {
     const addr = vm.sym[name];
     if (addr === undefined) { console.warn('blitHLE: missing ' + name); continue; }

@@ -78,6 +78,9 @@
   <div id="msg"></div>
   <button class="btn" id="ovResume">계속하기</button>
   <div class="row" style="margin:6px 0"><label for="bonus2">나만의 선수 보너스</label><input type="checkbox" id="bonus2"></div>
+  <div class="row" style="margin:6px 0"><label for="tiltOn">기울기 조작<small>스마트 방식 타격에서 기기를 기울여 타격 위치를 옮겨요</small></label><input type="checkbox" id="tiltOn"></div>
+  <div class="row" style="margin:6px 0"><label for="tiltInv">기울기 위아래 반대로</label><input type="checkbox" id="tiltInv"></div>
+  <div class="row" style="margin:6px 0"><label for="perfOn">속도 표시</label><input type="checkbox" id="perfOn"></div>
   <button class="btn ghost" id="ovSound">소리 끄기</button>
   <button class="btn ghost" id="ovExport">세이브 백업</button>
   <button class="btn ghost" id="ovQuit">처음 화면으로</button>
@@ -89,6 +92,7 @@
   <button class="btn" id="inOk">확인</button>
 </div></div>
 <div id="toast"></div>
+<div id="perf" style="position:fixed;left:50%;top:max(4px,env(safe-area-inset-top));transform:translateX(-50%);z-index:6;font:12px/1.4 ui-monospace,Menlo,monospace;color:#fff;background:rgba(0,0,0,.5);padding:2px 8px;border-radius:8px;display:none;pointer-events:none"></div>
 
 <script src="fflate.min.js"></script>
 <script src="armvm.js"></script>
@@ -97,6 +101,7 @@
 <script src="bbgame.js"></script>
 <script src="blithle.js"></script>
 <script src="mybonus.js"></script>
+<script src="mathhle.js"></script>
 <script>
 {
 const $ = id => document.getElementById(id);
@@ -238,7 +243,12 @@ function loop(t) {
   const dt = Math.min(t - last, 250); last = t; acc += dt;
   let n = 0;
   try {
+    const w0 = performance.now();
     while (acc >= interval && n < 2) { game.frame(); acc -= interval; n++; afterFrame(); }
+    if (perf.on && n) {
+      perf.work += performance.now() - w0; perf.n += n;
+      if (t - perf.t0 > 1000) { $('perf').textContent = (perf.n * 1000 / (t - perf.t0)).toFixed(1) + ' fps · ' + (perf.work / perf.n).toFixed(1) + ' ms/프레임 (목표 ' + interval.toFixed(0) + ')'; perf.t0 = t; perf.n = 0; perf.work = 0; }
+    }
     if (acc > interval * 3) acc = 0;
     if (n) draw();
   } catch (e) { crash(e); }
@@ -279,7 +289,7 @@ function resume() {
 /* ---------- input: single pointer like MotionEvent of the first finger ---------- */
 let activeId = null;
 const ev = (a, x, y) => { if (!game || !running) return; try { game.touch(a, x, y); } catch (e) { crash(e); } };
-cv.addEventListener('pointerdown', e => { e.preventDefault(); audio.unlock(); if (activeId !== null) return; activeId = e.pointerId; try { cv.setPointerCapture(e.pointerId); } catch (_) {} ev(0, ...toGame(e)); });
+cv.addEventListener('pointerdown', e => { e.preventDefault(); audio.unlock(); askTilt(); if (activeId !== null) return; activeId = e.pointerId; try { cv.setPointerCapture(e.pointerId); } catch (_) {} ev(0, ...toGame(e)); });
 cv.addEventListener('pointermove', e => { if (e.pointerId !== activeId) return; e.preventDefault(); ev(2, ...toGame(e)); });
 const up = e => { if (e.pointerId !== activeId) return; activeId = null; ev(1, ...toGame(e)); };
 cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', up);
@@ -335,6 +345,49 @@ $('bonus').addEventListener('change', e => setBonus(e.target.checked));
 $('bonus2').addEventListener('change', e => setBonus(e.target.checked));
 setBonus(bonusOn());
 
+/* ---------- tilt (Android orientation sensor) ---------- */
+const pref = (k, d) => { try { const v = localStorage.getItem(k); return v === null ? d : v === '1'; } catch (e) { return d; } };
+const setPref = (k, v) => { try { localStorage.setItem(k, v ? '1' : '0'); } catch (e) {} };
+const tilt = { on: pref('bs.tilt', true), inv: pref('bs.tiltInv', false), asked: false, ok: false, warned: false };
+$('tiltOn').checked = tilt.on; $('tiltInv').checked = tilt.inv;
+$('tiltOn').addEventListener('change', e => { tilt.on = e.target.checked; setPref('bs.tilt', tilt.on); if (tilt.on) askTilt(); });
+$('tiltInv').addEventListener('change', e => { tilt.inv = e.target.checked; setPref('bs.tiltInv', tilt.inv); });
+function askTilt() {                       // iOS asks for motion access; it must come from a tap
+  if (tilt.asked || !tilt.on) return; tilt.asked = true;
+  const D = window.DeviceOrientationEvent;
+  if (D && typeof D.requestPermission === 'function') {
+    D.requestPermission().then(st => { tilt.ok = st === 'granted'; if (!tilt.ok) toast('기울기 권한이 없어서 기울기 조작을 쓸 수 없어요. 설정 > Safari > 동작 및 방향 접근을 켜 주세요.', 5000); }).catch(() => { tilt.asked = false; });
+  } else tilt.ok = true;
+}
+const DEG = 180 / Math.PI;
+function onTiltSample(e) {
+  if (!game || !tilt.on || e.beta == null || e.gamma == null) return;
+  tilt.ok = true;
+  const b = e.beta / DEG, g = e.gamma / DEG;
+  const up = [-Math.cos(b) * Math.sin(g), Math.sin(b), Math.cos(b) * Math.cos(g)];   // "up" in device axes
+  let ang = typeof window.orientation === 'number' ? window.orientation : (screen.orientation ? -screen.orientation.angle : 0);
+  ang = ((ang % 360) + 360) % 360;
+  // screen right / up in device axes (window.orientation 90 = turned counter-clockwise)
+  let R, U;
+  if (ang === 90) { R = [0, -1, 0]; U = [1, 0, 0]; } else if (ang === 180) { R = [-1, 0, 0]; U = [0, -1, 0]; }
+  else if (ang === 270) { R = [0, 1, 0]; U = [-1, 0, 0]; } else { R = [1, 0, 0]; U = [0, 1, 0]; }
+  if (geo.rot) { const t = R; R = [-U[0], -U[1], -U[2]]; U = t; }      // portrait page: the game is drawn turned clockwise
+  const dot = (a, c) => a[0] * c[0] + a[1] * c[1] + a[2] * c[2];
+  const rr = Math.max(-1, Math.min(1, dot(up, R))), uu = dot(up, U), nn = up[2];
+  const pitch = Math.asin(rr) * DEG;                       // right edge down -> smaller (Android landscape convention)
+  let roll = -Math.atan2(uu, nn) * DEG; if (tilt.inv) roll = -roll;
+  game.orientation(e.alpha || 0, pitch, roll);
+}
+addEventListener('deviceorientation', onTiltSample);
+const onSensor = enabled => {
+  if (enabled && tilt.on && !tilt.ok && !tilt.warned) { tilt.warned = true; toast('기울기 조작을 쓰려면 화면을 한 번 눌러 동작 접근을 허용해 주세요.', 4000); }
+};
+
+/* ---------- speed display ---------- */
+const perf = { on: pref('bs.perf', false), t0: 0, n: 0, work: 0 };
+$('perfOn').checked = perf.on; $('perf').style.display = perf.on ? 'block' : 'none';
+$('perfOn').addEventListener('change', e => { perf.on = e.target.checked; setPref('bs.perf', perf.on); $('perf').style.display = perf.on ? 'block' : 'none'; });
+
 /* game language (Java Locale -> getLocaleID: 1 Korea, 3 Japan, 2 other) */
 const LANGS = { ko: 1, en: 2, ja: 3 };
 const getLang = () => { try { const v = localStorage.getItem('bs.lang'); return LANGS[v] ? v : 'ko'; } catch (e) { return 'ko'; } };
@@ -372,9 +425,11 @@ async function boot(blob) {
       onIAP: () => { pendingIAP = true; },
       onExit: () => { pause(); fatal = true; showOverlay('게임 종료', '게임을 종료했어요. 처음 화면으로 돌아가서 다시 시작할 수 있어요.'); },
       onHelp: () => {},
+      onSensor,
       log: s => { if (/unhandled|unimplemented|\?/.test(s)) console.warn(s); },
     });
     blit = installBlitHLE(game.vm);
+    window.__math = installMathHLE(game.vm, {});
     bonus = installMyBonus(game.vm, { enabled: bonusOn() });
     window.__bs = { game, blit, bonus };
     game.boot(800, 480);

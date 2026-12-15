@@ -68,6 +68,7 @@ function BBGame(opts) {
   this.fps = 0; this.uiStatus = -1;
   this.useCustomGesture = false; this.gestureBuilder = false; this.gestureName = null;
   this.font = new NexusFont(this, opts.createCanvas);
+  this.sensor = { enabled: false, calib: true, mode: 0, a: 0, b: 0, c: 0, j: 0, k: 0, l: 0, m: 0, r: null, s: null };
   this.frameBuf = 0; this.frameFmt = null;
   this.trace = opts.trace || null;
 }
@@ -541,11 +542,19 @@ P.java = function (name, sig, v) {
     case 'NexusTouchSimpleFlingEnable': this.simpleFling = !!v[0]; return 0;
     case 'NexusTouchGestureName': { const n = this.useCustomGesture ? this.gesture.name : this.gestureName; return n === null ? 0 : this.newString(n); }
     case 'NexusTouchInitGestureName': this.gestureName = null; if (this.useCustomGesture) this.gesture.name = null; return 0;
-    case 'NexusSensorEnable': case 'NexusSensorOrientationType': return 0;
-    case 'GetNexusSensorXAngle': case 'GetNexusSensorYAngle': case 'GetNexusSensorXInc': case 'GetNexusSensorYInc': return 0;
-    case 'IsNexusSensorBottomAcceleration': case 'IsNexusSensorBottomOrientation': case 'IsNexusSensorLeftAcceleration':
-    case 'IsNexusSensorLeftOrientation': case 'IsNexusSensorRightAcceleration': case 'IsNexusSensorRightOrientation':
-    case 'IsNexusSensorShakeDevice': case 'IsNexusSensorTopAcceleration': case 'IsNexusSensorTopOrientation': return 0;
+    // orientation sensor (p3.e): the game reads the integer pitch/roll and their changes
+    case 'NexusSensorEnable': { const S = this.sensor; S.enabled = !!v[0]; S.calib = !!v[0]; if (O.onSensor) O.onSensor(S.enabled); return 0; }
+    case 'NexusSensorOrientationType': this.sensor.mode = v[0] ? 1 : 0; return 0;
+    case 'GetNexusSensorXAngle': return this.sensor.l | 0;
+    case 'GetNexusSensorYAngle': return this.sensor.m | 0;
+    case 'GetNexusSensorXInc': return this.sensor.j | 0;
+    case 'GetNexusSensorYInc': return this.sensor.k | 0;
+    case 'IsNexusSensorBottomOrientation': return this.sensor.r === 'b' ? 1 : 0;
+    case 'IsNexusSensorTopOrientation': return this.sensor.r === 'a' ? 1 : 0;
+    case 'IsNexusSensorLeftOrientation': return this.sensor.s === 'c' ? 1 : 0;
+    case 'IsNexusSensorRightOrientation': return this.sensor.s === 'd' ? 1 : 0;
+    case 'IsNexusSensorBottomAcceleration': case 'IsNexusSensorLeftAcceleration': case 'IsNexusSensorRightAcceleration':
+    case 'IsNexusSensorShakeDevice': case 'IsNexusSensorTopAcceleration': return 0;   // only the orientation sensor is registered
     // ---- signature check (game code itself ignores the result in this build)
     case 'getPackageManager': return this.newObj({ t: 'PackageManager', cls: 'android/content/pm/PackageManager' });
     case 'getPackageName': return this.newString(PKG);
@@ -796,6 +805,25 @@ P.touch = function (action, x, y) {          // action: 0 down, 1 up, 2 move (Mo
   this.enqueue(type, x | 0, y | 0, 0);
 };
 P.key = function (down, code) { this.enqueue(down ? 2 : 3, code, 0, 0); };
+/* Orientation sample in Android TYPE_ORIENTATION terms (degrees): azimuth, pitch (-180..180), roll (-90..90).
+   Port of p3.e.i() with E()/G(): only applied while the game has the sensor enabled. */
+P.orientation = function (az, pitch, roll) {
+  const S = this.sensor;
+  if (!S.enabled) return;
+  S.r = null; S.s = null;
+  if (S.calib) { S.a = az; S.b = pitch; S.c = roll; S.j = 0; S.k = 0; S.calib = false; }
+  S.l = Math.trunc(pitch); S.m = Math.trunc(roll);
+  const G = pitch, H = roll;
+  if (S.mode === 0) {
+    if (G <= -40 || G >= 0) { if (G < -52 && G > -90) { S.r = 'b'; S.k++; } } else { S.r = 'a'; S.k--; }
+    if (H > 3) { S.s = 'c'; S.j--; } else if (H < -3) { S.s = 'd'; S.j++; }
+  } else {
+    const hi = S.b + 6, lo = S.b - 6;
+    if (G <= hi || G >= hi + 45) { if (G < lo && G > lo - 45) { S.r = 'b'; S.k++; } } else { S.r = 'a'; S.k--; }
+    if (H > 3) S.s = G <= -90 ? 'd' : 'c'; else if (H < -3) S.s = G <= -90 ? 'c' : 'd';
+    if (S.s === 'c') S.j--; else if (S.s === 'd') S.j++;
+  }
+};
 P.back = function () { this.key(true, -16); this.key(false, -16); };
 P.enqueue = function (t, a, b, c) {
   // EventQueue(30, clip): drop to queue length like Java (moves are thinned there too)
