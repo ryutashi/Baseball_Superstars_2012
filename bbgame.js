@@ -46,7 +46,7 @@ function BBGame(opts) {
   this.heapBase = (vm.imageEnd + 0xffff) & ~0xffff;
   this.brk = this.heapBase; this.heapEnd = vm.stackTop - 0x200000;
   const JNI_BASE = vm.extraBase;
-  this.freeLists = new Map();
+  this.freeLists = new Map(); this.big = []; this.locals = []; this.pinned = new Set(); this.natDepth = 0;
   // objects (JNI handles)
   this.objs = new Map(); this.nobj = 0x1000;
   this.methods = []; this.mids = new Map();
@@ -75,22 +75,76 @@ function BBGame(opts) {
 const P = BBGame.prototype;
 
 /* ---------------------------------------------------------------- memory */
+/* Heap: exact-size free lists for small blocks; address-ordered best-fit list with splitting and
+   coalescing for large ones (asset buffers come in many different sizes, and exact-size lists alone
+   let the heap grow until "out of memory" in long sessions). Block = 16-byte header (payload size) + payload. */
+const BIG = 4096;
 P.malloc = function (n) {
   n = ((n >>> 0) + 15) & ~15 || 16;
-  const l = this.freeLists.get(n);
-  if (l && l.length) return l.pop();
-  const a = this.brk; this.brk += n + 16;
-  if (this.brk > this.heapEnd) throw new Error('out of memory (' + (this.brk >> 20) + ' MB)');
+  if (n <= BIG) {
+    const l = this.freeLists.get(n);
+    if (l && l.length) return l.pop();
+  } else {
+    const a = this.bigFit(n);
+    if (a) return a;
+  }
+  const a = this.brk;
+  if (a + n + 16 > this.heapEnd) return this.mallocLast(n);
+  this.brk += n + 16;
   this.vm.m32[a >> 2] = n; return a + 16;
+};
+P.bigFit = function (n) {                       // best fit among free large blocks
+  const big = this.big || (this.big = []);
+  let bi = -1, bn = 0;
+  for (let i = 0; i < big.length; i++) { const b = big[i]; if (b.n >= n && (bi < 0 || b.n < bn)) { bi = i; bn = b.n; if (bn === n) break; } }
+  if (bi < 0) return 0;
+  const b = big[bi];
+  if (b.n - n >= BIG + 16) {                    // split: the rest stays free
+    const rest = { a: b.a + 16 + n, n: b.n - n - 16 };
+    this.vm.m32[rest.a >> 2] = rest.n;
+    big[bi] = rest;
+  } else { big.splice(bi, 1); n = b.n; }
+  this.vm.m32[b.a >> 2] = n; this.bigBytes = (this.bigBytes || 0) - (n + 16);
+  return b.a + 16;
+};
+P.mallocLast = function (n) {                   // heap full: any free block that is large enough
+  for (const [sz, l] of this.freeLists) if (sz >= n && l.length) return l.pop();
+  const big = this.big || [];
+  for (let i = 0; i < big.length; i++) if (big[i].n >= n) { const b = big.splice(i, 1)[0]; this.vm.m32[b.a >> 2] = b.n; return b.a + 16; }
+  throw new Error('out of memory (' + (this.brk >> 20) + ' MB)');
 };
 P.msize = function (a) { return this.vm.m32[(a - 16) >> 2]; };
 P.free = function (a) {
   a >>>= 0; if (!a) return;
   if (a < this.heapBase || a >= this.brk) { if (this.opts.log) this.opts.log('bad free 0x' + a.toString(16) + ' ' + this.vm.backtrace(3).join(' < ')); return; }
-  const n = this.msize(a); let l = this.freeLists.get(n);
-  if (!l) this.freeLists.set(n, l = []); l.push(a);
+  const n = this.msize(a);
+  if (n <= BIG) { let l = this.freeLists.get(n); if (!l) this.freeLists.set(n, l = []); l.push(a); return; }
+  const big = this.big || (this.big = []);
+  let blk = { a: a - 16, n };
+  // address-ordered insert with coalescing of free neighbours
+  let lo = 0, hi = big.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (big[mid].a < blk.a) lo = mid + 1; else hi = mid; }
+  if (lo < big.length && blk.a + 16 + blk.n === big[lo].a) { blk.n += 16 + big[lo].n; big.splice(lo, 1); }
+  if (lo > 0 && big[lo - 1].a + 16 + big[lo - 1].n === blk.a) { lo--; big[lo].n += 16 + blk.n; blk = big[lo]; big.splice(lo, 1); }
+  if (blk.a + 16 + blk.n === this.brk) { this.brk = blk.a; return; }     // top of the heap: give it back
+  this.vm.m32[blk.a >> 2] = blk.n;
+  big.splice(lo, 0, blk);
 };
-P.newObj = function (o) { const h = ++this.nobj; this.objs.set(h, o); return h; };
+/* JNI local references: arrays and strings handed to native code live until the native call returns
+   (or DeleteLocalRef), unless made global. Arrays hold heap memory, so they are freed then. */
+P.pin = function (h) { if (h) this.pinned.add(h); return h; };
+P.release = function (h) {
+  if (!h || this.pinned.has(h)) return;
+  const o = this.objs.get(h); if (!o) return;
+  if (o.t === 'array') { this.free(o.addr); this.objs.delete(h); }
+  else if (o.t === 'String') this.objs.delete(h);
+};
+P.releaseLocals = function () {
+  const l = this.locals; if (!l.length) return;
+  for (let i = 0; i < l.length; i++) this.release(l[i]);
+  l.length = 0;
+};
+P.newObj = function (o) { const h = ++this.nobj; this.objs.set(h, o); if (o.t === 'array' || o.t === 'String') this.locals.push(h); return h; };
 P.newArray = function (kind, data, len) {
   const sz = { Z: 1, B: 1, C: 2, S: 2, I: 4, J: 8, F: 4, D: 8 }[kind];
   const n = len !== undefined ? len : data.length / sz;
@@ -376,9 +430,10 @@ P.jni = function (i) {
   if (i === 4) ret = 0x10006;                                                // GetVersion
   else if (i === 6) ret = this.newObj({ t: 'Class', name: latin1(vm.cstr(a[1])) });   // FindClass
   else if (i === 15 || i === 16 || i === 17 || i === 228) ret = 0;          // exceptions
-  else if (i === 21 || i === 25) ret = a[1];                                // NewGlobalRef / NewLocalRef
+  else if (i === 21) ret = this.pin(a[1]);                                  // NewGlobalRef (never freed)
+  else if (i === 25) ret = a[1];                                            // NewLocalRef
   else if (i === 22 || i === 26 || i === 19) ret = 0;
-  else if (i === 23) ret = 0;                                               // DeleteLocalRef (kept: handles are cheap)
+  else if (i === 23) { this.release(a[1]); ret = 0; }                     // DeleteLocalRef
   else if (i === 20) ret = a[1];
   else if (i === 31) { const o = this.objs.get(a[1]); ret = this.newObj({ t: 'Class', name: o ? (o.cls || o.t) : '?' }); }
   else if (i === 33 || i === 113 || i === 94 || i === 144) {               // Get(Static)MethodID / FieldID
@@ -673,7 +728,7 @@ NexusFont.prototype.draw = function (x, ybase, text) {
 };
 NexusFont.prototype.floats = function (vals, handle) {
   const h = this.h;
-  if (!handle) handle = h.newArray('F', null, vals.length);
+  if (!handle) handle = h.pin(h.newArray('F', null, vals.length));
   const o = h.objs.get(handle);
   for (let i = 0; i < vals.length; i++) h.vm.m32[(o.addr >> 2) + i] = fbits(vals[i]);
   return handle;
@@ -688,7 +743,7 @@ NexusFont.prototype.call = function (name, v) {
         this.canvas = this.createCanvas(this.w, this.hh);
         this.g = this.canvas.getContext('2d', { willReadFrequently: true });
         this.inited = true; this.size = 12; this.color = 0xff000000 | 0; this.align = 1; this.cur = -1;
-        this.ibuf = h.newArray(this.bpp === 16 ? 'S' : 'I', null, this.w * this.hh);
+        this.ibuf = h.pin(h.newArray(this.bpp === 16 ? 'S' : 'I', null, this.w * this.hh));
         this.rect = 0; this.msize = 0;
       }
       return 1;
@@ -772,7 +827,11 @@ NexusFont.prototype.call = function (name, v) {
 
 /* ---------------------------------------------------------------- lifecycle */
 const N = 'Java_com_gamevil_nexus2_Natives_';
-P.nat = function (n, ...args) { return this.vm.call(this.vm.sym[N + n], [this.env, this.cls, ...args]); };
+P.nat = function (n, ...args) {
+  this.natDepth++;
+  try { return this.vm.call(this.vm.sym[N + n], [this.env, this.cls, ...args]); }
+  finally { if (--this.natDepth === 0) this.releaseLocals(); }
+};
 P.boot = function (displayW, displayH) {
   const vm = this.vm;
   this.gesture = new CustomGesture(this);
