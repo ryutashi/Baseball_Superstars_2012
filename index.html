@@ -206,13 +206,18 @@ const audio = {
     if (vol === 0 && loop) { this.stop(); return; }
     this.vol = Math.max(0, Math.min(1, (vol || 0) / 100)); if (this.gain && !this.muted) this.gain.gain.value = this.vol;
     const isBgm = id <= BGM_MAX || id === BGM_EXTRA;
-    if (isBgm) { this.stop(); this.bgmId = id; this.bgmArgs = [id, vol, loop]; }
+    let seq = 0;
+    if (isBgm) { this.stop(); this.bgmId = id; this.bgmArgs = [id, vol, loop]; seq = this.bgmSeq; }
     const b = await this.buf(id); if (!b) return;
-    if (isBgm && this.bgmId !== id) return;
-    const s = this.ctx.createBufferSource(); s.buffer = b; s.loop = isBgm && !!loop; s.connect(this.gain); s.start();
-    if (isBgm) this.bgm = s;
+    // only the latest BGM request may start (a decode can finish after a newer request or a stop)
+    if (isBgm && (seq !== this.bgmSeq || this.bgmId !== id)) return;
+    const s = this.ctx.createBufferSource(); s.buffer = b; s.loop = isBgm && !!loop; s.connect(this.gain);
+    if (isBgm) { this.stopSources(); this.bgmSrc.add(s); s.onended = () => this.bgmSrc.delete(s); this.bgm = s; }
+    s.start();
   },
-  stop() { if (this.bgm) { try { this.bgm.stop(); } catch (e) {} } this.bgm = null; this.bgmId = -1; },
+  bgmSeq: 0, bgmSrc: new Set(),
+  stopSources() { for (const x of this.bgmSrc) { try { x.stop(); } catch (e) {} } this.bgmSrc.clear(); },
+  stop() { this.bgmSeq++; this.stopSources(); this.bgm = null; this.bgmId = -1; },
   setMuted(m) { this.muted = m; if (this.gain) this.gain.gain.value = m ? 0 : this.vol; }
 };
 
