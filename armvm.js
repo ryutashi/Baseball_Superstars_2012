@@ -243,6 +243,9 @@ P.pltTarget = function (stub, lr) {
   }
   return t;
 };
+// an HLE function may return ARMVM.FALL (with the registers untouched) to run the original code instead
+const FALL = Object.freeze({ fall: true });
+P.FALL = FALL;
 P.setHLE = function (addr, fn) { addr &= ~1; this.hle.set(addr, fn); this.hleAt[addr >> 1] = 1; };
 
 /* ---------------------------------------------------------------- calling */
@@ -261,7 +264,7 @@ P.call = function (fn, args) {
   this.depth++;
   const sl = this.stepLimit, itSaved = this.it; this.stepLimit = 0; this.it = 0;   // a nested call always runs to completion, outside any IT block
   try { this.run(); } finally { this.depth--; this.stepLimit = sl; this.it = itSaved; }
-  const res = r[0], res1 = r[1];
+  const res = r[0], res1 = r[1]; this.ret2 = r[2]; this.ret3 = r[3];
   if (saved) { r.set(saved.r); this.N = saved.N; this.Z = saved.Z; this.C = saved.C; this.V = saved.V; this.thumb = saved.thumb; }
   this.ret1 = res1;
   return res;
@@ -315,9 +318,11 @@ P.run = function () {
       }
       if (hleAt[pc >> 1]) {
         self.N = N; self.Z = Z; self.C = C; self.V = V; r[15] = pc;
-        self.hle.get(pc)();
-        N = self.N; Z = self.Z; C = self.C; V = self.V;
-        const lr = r[14] >>> 0; pc = lr & ~1; thumb = lr & 1; chk = true; continue;
+        if (self.hle.get(pc)() !== FALL) {
+          N = self.N; Z = self.Z; C = self.C; V = self.V;
+          const lr = r[14] >>> 0; pc = lr & ~1; thumb = lr & 1; chk = true; continue;
+        }
+        // the HLE declined (left all registers untouched): run the original instruction at pc
       }
       if (pc >= self.memSize || (pc === 0)) throw new Error('jump to bad address 0x' + pc.toString(16) + ' lr=' + self.where(r[14]));
     }

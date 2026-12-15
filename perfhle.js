@@ -331,8 +331,178 @@ function installPerfHLE(vm, opts = {}) {
     }
   }
 
+  // ---------------- compiler-rt division helpers (ARM code without symbols in 1.3.2) ----------------------
+  // __aeabi_idiv / uidiv / idivmod / uidivmod / ldivmod / uldivmod. A zero divisor runs the original code
+  // (its result there depends on stale stack contents).
+  const RT = { idiv: 0x378730, uidiv: 0x37875c, idivmod: 0x378bf0, uidivmod: 0x3791a4, ldivmod: 0x378e34, uldivmod: 0x3791c0 };
+  const rtOk = u32(0x37875c) === 0xe3510001 && u32(0x378e34) === 0xe92d4040 && u32(0x3791c0) === 0xe92d4040 && u32(0x3791a4) === 0xe52de004;
+  const rtFns = {};
+  if (rtOk) {
+    const orig = () => vm.FALL;                     // run the original code in place
+    rtFns.uidiv = () => { const b = r[1] >>> 0; if (!b) return orig(); r[0] = Math.floor((r[0] >>> 0) / b); };
+    rtFns.idiv = () => { const b = r[1] | 0; if (!b) return orig(); r[0] = Math.trunc((r[0] | 0) / b) | 0; };
+    rtFns.uidivmod = () => { const a = r[0] >>> 0, b = r[1] >>> 0; if (!b) return orig(); r[0] = Math.floor(a / b); r[1] = a % b; };
+    rtFns.idivmod = () => { const a = r[0] | 0, b = r[1] | 0; if (!b) return orig(); r[0] = Math.trunc(a / b) | 0; r[1] = (a % b) | 0; };
+    const B32 = 0x100000000;
+    const split = (v, signed) => { const u = BigInt.asUintN(64, v); r[0] = Number(u & 0xffffffffn); r[1] = Number(u >> 32n); };
+    rtFns.uldivmod = () => {
+      const nl = r[0] >>> 0, nh = r[1] >>> 0, dl = r[2] >>> 0, dh = r[3] >>> 0;
+      if (!dl && !dh) return orig();
+      if (!nh && !dh) { r[0] = Math.floor(nl / dl); r[1] = 0; r[2] = nl % dl; r[3] = 0; return; }
+      const n = (BigInt(nh) << 32n) | BigInt(nl), d = (BigInt(dh) << 32n) | BigInt(dl);
+      const q = n / d, m = n % d;
+      r[0] = Number(q & 0xffffffffn); r[1] = Number(q >> 32n); r[2] = Number(m & 0xffffffffn); r[3] = Number(m >> 32n);
+    };
+    rtFns.ldivmod = () => {
+      const nl = r[0] >>> 0, nh = r[1] | 0, dl = r[2] >>> 0, dh = r[3] | 0;
+      if (!dl && !dh) return orig();
+      // both values fit in 32-bit signed: plain numbers
+      if ((nh === 0 && nl < 0x80000000) || (nh === -1 && nl >= 0x80000000)) {
+        if ((dh === 0 && dl < 0x80000000) || (dh === -1 && dl >= 0x80000000)) {
+          const a = nl | 0, b = dl | 0;
+          if (!(a === -0x80000000 && b === -1)) {
+            const q = Math.trunc(a / b), m = a % b;
+            r[0] = q | 0; r[1] = q < 0 ? -1 : 0; r[2] = m | 0; r[3] = m < 0 ? -1 : 0; return;
+          }
+        }
+      }
+      const n = BigInt.asIntN(64, (BigInt(nh >>> 0) << 32n) | BigInt(nl)), d = BigInt.asIntN(64, (BigInt(dh >>> 0) << 32n) | BigInt(dl));
+      const q = BigInt.asUintN(64, n / d), m = BigInt.asUintN(64, n % d);
+      r[0] = Number(q & 0xffffffffn); r[1] = Number(q >> 32n); r[2] = Number(m & 0xffffffffn); r[3] = Number(m >> 32n);
+    };
+    for (const [k, f] of Object.entries(rtFns)) fns['rt:' + k] = f;
+  }
+
+  // ---------------- CLMath::Sqrt(n) = CL_NewtonRaphsonMethod(CL_SquareFn, CL_SquareDiff, n, 0xffff) - 1 ------
+  // x' = x - (x*x - n) / (2x) with 32-bit wrap-around and an unsigned division (x / 0 = 0), until x is 0 or stable.
+  const fSqrt = S('_ZN6CLMath4SqrtEj');
+  if (fSqrt !== undefined && (fSqrt & ~1) === 0x221a24 && (gotPtr(0x221a2e, 0x18) & ~1) === (S('_Z11CL_SquareFni') & ~1)
+      && (gotPtr(0x221a34, 0x14) & ~1) === (S('_Z13CL_SquareDiffi') & ~1) && u32(0x221a3e) !== 0) {
+    fns._ZN6CLMath4SqrtEj = () => {
+      const n = r[0] | 0;
+      let prev = 0xfffe, x = 0xffff, fx = Math.imul(x, x), guard = 0;
+      while (x !== 0 && x !== prev) {
+        if (++guard > 1e6) throw new Error('CLMath::Sqrt does not converge for ' + n);
+        prev = x;
+        const d = (x << 1) >>> 0, num = (fx - n) >>> 0;
+        const q = d === 0 ? 0 : Math.floor(num / d);
+        x = (x - q) | 0;
+        fx = Math.imul(x, x);
+      }
+      r[0] = (x - 1) | 0;
+    };
+  }
+
+  // ---------------- CCLDefenderAIMain::UpdatePriority(): orders the 9 fielders for 6 criteria ----------------
+  // D[i] = CCLDefenseStatic::GetDefender(i); for each criterion k: the game's restart-on-swap ordering by the int
+  // at D + k*0x34 + 0x48 (larger first), then D[m] + k*0x34 + 0x54 = rank m.
+  const fPrio = S('_ZN17CCLDefenderAIMain14UpdatePriorityEv'), fGetDef = S('_ZN16CCLDefenseStatic11GetDefenderEi');
+  if (fPrio !== undefined && fGetDef !== undefined && (fPrio & ~1) === 0x1f8538) {
+    const i32 = a => u32(a) | 0;
+    const w32 = (a, v) => { m8[a] = v; m8[a + 1] = v >> 8; m8[a + 2] = v >> 16; m8[a + 3] = v >>> 24; };
+    fns._ZN17CCLDefenderAIMain14UpdatePriorityEv = () => {
+      const D = [];
+      for (let i = 0; i <= 8; i++) D.push(vm.call(fGetDef, [i]) >>> 0);
+      for (let k = 0; k <= 5; k++) {
+        const off = k * 0x34;
+        for (let i = 0; i <= 8; i++) {
+          for (let j = 0; j <= 8; j++) {
+            if (i === j) continue;
+            if (i32((D[i] + off + 0x48) >>> 0) < i32((D[j] + off + 0x48) >>> 0)) { const t = D[i]; D[i] = D[j]; D[j] = t; j = -1; }
+          }
+        }
+        for (let m = 0; m <= 8; m++) w32((D[m] + off + 0x54) >>> 0, m);
+      }
+      r[0] = gotVal(0x1f8648, 0x18);
+    };
+  }
+
+  // ---------------- CGxZeroEffectPZD::DoEffect_FLIP_LR_16(zero, -, -, mpl, -, -): mirrors a 16-bit RLE image ----
+  // in place, row by row, using the work buffer mpl->buf (u16 nodes: size, link, data...) and reversing the alpha
+  // plane of each row. Error paths print through MC_knlPrintk like the original and return 0.
+  const fFlip16 = S('_ZN16CGxZeroEffectPZD19DoEffect_FLIP_LR_16EP10CGxPZxZerot13tagEffectTypeP6CGxMPLPsS5_');
+  const fGetCI = S('_ZN10CGxPZxZero14GetCompressImgEv'), fPrintk = S('MC_knlPrintk');
+  if (fFlip16 !== undefined && (fFlip16 & ~1) === 0x1bf948 && fGetCI !== undefined && fPrintk !== undefined) {
+    const FMT = [[0x1bfb40, 0x1b4], [0x1bfbb8, 0x140], [0x1bfc22, 0xdc], [0x1bfcaa, 0x58]].map(([at, imm]) => (lit(at, imm) + at + 2 + 4) >>> 0);
+    const w16 = (a, v) => { m8[a] = v; m8[a + 1] = v >> 8; };
+    const i32 = a => u32(a) | 0;
+    fns._ZN16CGxZeroEffectPZD19DoEffect_FLIP_LR_16EP10CGxPZxZerot13tagEffectTypeP6CGxMPLPsS5_ = () => {
+      const zero = r[0] >>> 0, M = r[3] >>> 0;
+      let p = vm.call(fGetCI, [zero]) >>> 0;
+      const buf = u32(M);
+      let idx = 1;
+      const h = u16(p);
+      r[0] = 0;
+      if (h !== 0xfffc && h !== 0xfff9) return;
+      p = (p + 2) >>> 0;
+      let alphaBase = 0, alen = 0, apos = 0;
+      if (h === 0xfff9) {
+        const c = vm.call(fGetCI, [zero]) >>> 0;
+        alphaBase = (c + u32(c + 2)) >>> 0;
+        p = (p + 8) >>> 0;
+      }
+      apos = alphaBase;
+      let out = p;
+      const fail = (k, a) => { vm.call(fPrintk, [FMT[k], a | 0, i32(M + 4)]); r[0] = 0; };
+      for (let guard = 0; ; guard++) {
+        if (guard > 1e8) throw new Error('DoEffect_FLIP_LR_16: runaway');
+        const c = u16(p);
+        if (c === 0xffff) { w16(out, c); out = (out + 2) >>> 0; break; }
+        p = (p + 2) >>> 0;
+        if (c === 0xfffe) {
+          do {
+            const e = (buf + idx * 2) >>> 0;
+            const n = u16(e);
+            idx = u16(e + 2);
+            m8.copyWithin(out, e + 4, e + 4 + n * 2);
+            out = (out + n * 2) >>> 0;
+          } while (idx !== 0x7fff);
+          idx = 1;
+          const b2 = u32(M), len = u32(M + 4);
+          m8.fill(0, b2, b2 + len);
+          w16(out, c); out = (out + 2) >>> 0;
+          if (alphaBase !== 0 && alen >= 1) {
+            const half = alen >> 1;
+            for (let i = 0; i < half; i++) {
+              const a = (apos + i) >>> 0, b = (apos + alen - i - 1) >>> 0;
+              const t = m8[a]; m8[a] = m8[b]; m8[b] = t;
+            }
+            apos = (apos + alen) >>> 0; alen = 0;
+          }
+          continue;
+        }
+        if (idx >= i32(M + 4)) { fail(0, idx + 1); return; }
+        if (idx <= 0) idx = 1;
+        let e = (buf + idx * 2) >>> 0;
+        let n = u16(e);
+        const nxt = u16(e + 2);
+        let cur = idx & 0xffff;
+        if (nxt === 0) cur = 0x7fff;
+        else idx = (idx + n + 2) | 0;
+        if (idx >= i32(M + 4)) { fail(1, idx + 1); return; }
+        e = (buf + idx * 2) >>> 0;
+        w16(e, 1); w16(e + 2, cur); w16(e + 4, c);
+        if (c >= 0xc000) {
+          n = (u16(e) + 1) & 0xffff;
+          if (idx + n + 2 >= i32(M + 4)) { fail(2, idx + n + 3); return; }
+          w16(e, n);
+          w16(e + 6, u16(p)); p = (p + 2) >>> 0;
+          alen = (alen + (c & 0x3fff)) | 0;
+        } else if (c >= 0x8000) {
+          let c2 = c & 0x7fff;
+          n = (u16(e) + c2) & 0xffff;
+          alen = (alen + c2) | 0;
+          if (idx + n + 2 >= i32(M + 4)) { fail(3, idx + n + 3); return; }
+          w16(e, n);
+          while (c2 !== 0) { c2 = (c2 - 1) & 0xffff; w16(e + 6 + c2 * 2, u16(p)); p = (p + 2) >>> 0; }
+        }
+      }
+      r[0] = 0;
+    };
+  }
+
   // ---------------- install (optionally with whole-memory verification) ----------------
-  const RET = { _Z12Gcx_MM_Allocj: 1, _ZN14CGxFACharCache8findCharEPKci: 1, _ZN14CGxFACharCache7addCharEPKci: 1 };
+  const RET = { _ZN16CGxZeroEffectPZD19DoEffect_FLIP_LR_16EP10CGxPZxZerot13tagEffectTypeP6CGxMPLPsS5_: 1, _Z12Gcx_MM_Allocj: 1, _ZN14CGxFACharCache8findCharEPKci: 1, _ZN14CGxFACharCache7addCharEPKci: 1 };
   const stackLo = vm.stackTop - (2 << 20);
   // REGION[name](args) -> [start, length] of the memory the function may write (others are compared fully)
   const REGION = {
@@ -364,13 +534,13 @@ function installPerfHLE(vm, opts = {}) {
     }
     r.set(regs); r[0] = rO;
   };
-  const NARGS = { _ZN8CEmitter8DrawLineEiiii: 5, _Z12Gcx_MM_Allocj: 1, _Z17DrawOP_BLEND16_16PtS_iiiiii: 8, _ZN14CGxFACharCache8findCharEPKci: 3, _ZN14CGxFACharCache7addCharEPKci: 3 };
+  const NARGS = { _ZN16CGxZeroEffectPZD19DoEffect_FLIP_LR_16EP10CGxPZxZerot13tagEffectTypeP6CGxMPLPsS5_: 6, _ZN8CEmitter8DrawLineEiiii: 5, _Z12Gcx_MM_Allocj: 1, _Z17DrawOP_BLEND16_16PtS_iiiiii: 8, _ZN14CGxFACharCache8findCharEPKci: 3, _ZN14CGxFACharCache7addCharEPKci: 3 };
   for (const [name, f] of Object.entries(fns)) {
     if (opts.only && !opts.only.test(name)) continue;
-    const a = S(name); if (a === undefined) continue;
+    const a = name.startsWith('rt:') ? RT[name.slice(3)] : S(name); if (a === undefined) continue;
     const addr = a & ~1;
-    const counted = () => { stats.calls[name] = (stats.calls[name] || 0) + 1; f(); };
-    vm.setHLE(addr, opts.verify ? verifyWrap(name, addr, f, NARGS[name] || 8) : counted);
+    const counted = () => { stats.calls[name] = (stats.calls[name] || 0) + 1; return f(); };
+    vm.setHLE(addr, opts.verify && !name.startsWith('rt:') ? verifyWrap(name, addr, f, NARGS[name] || 8) : counted);
   }
   stats.installed = Object.keys(fns).length;
   return stats;
