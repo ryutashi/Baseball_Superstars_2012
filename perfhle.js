@@ -501,24 +501,72 @@ function installPerfHLE(vm, opts = {}) {
     };
   }
 
+
+  // ---------------- CGxStream memory streams (tiny but called thousands of times while player art loads) -------
+  // handle p: [p+0] = base, [p+4] = position, [p+8] = size. this: [this+0] = handle, [this+4] = stream type.
+  const w32 = (a, v) => { m8[a] = v; m8[a + 1] = v >>> 8; m8[a + 2] = v >>> 16; m8[a + 3] = v >>> 24; };
+  const fGMB = S('_ZN9CGxStream15GetMemoryBufferEj'), fRM = S('_ZN9CGxStream7ReadMemEPvS0_j'), fSM = S('_ZN9CGxStream7SeekMemEPvli');
+  if (fGMB !== undefined && (fGMB & ~1) === 0x1bd8d8 && u16(0x1bd8e4) === 0xf1b0) {
+    fns._ZN9CGxStream15GetMemoryBufferEj = () => {
+      const t = r[0] >>> 0, n = r[1] >>> 0;
+      if (u32(t + 4) !== 0x10000000) { r[0] = 0; return; }
+      const p = u32(t);
+      if (p === 0) { r[0] = 0; return; }
+      const pos = u32(p + 4);
+      w32(p + 4, (pos + n) >>> 0);
+      r[0] = (u32(p) + pos) >>> 0;
+    };
+  }
+  if (fRM !== undefined && (fRM & ~1) === 0x1bd598 && u16(0x1bd5e4) === 0xf1bc) {
+    fns._ZN9CGxStream7ReadMemEPvS0_j = () => {
+      const p = r[0] >>> 0, dst = r[1] >>> 0, n = r[2] >>> 0;
+      const pos = u32(p + 4);
+      if (((pos + n) >>> 0) > u32(p + 8)) { r[0] = 0; return; }
+      const src = (u32(p) + pos) >>> 0;
+      if (n) m8.copyWithin(dst, src, src + n);
+      w32(p + 4, (pos + n) >>> 0);
+      r[0] = n;
+    };
+  }
+  if (fSM !== undefined && (fSM & ~1) === 0x1bd664 && u16(0x1bd6a2) === 0xf06f) {
+    fns._ZN9CGxStream7SeekMemEPvli = () => {
+      const p = r[0] >>> 0, wh = r[1] | 0, off = r[2] | 0;
+      const size = u32(p + 8);
+      if (wh === 0 && off >= 0 && size > (off >>> 0)) { w32(p + 4, off); r[0] = 0; return; }
+      if (wh === 2 && size !== 0x0fffffff && off <= -1 && size > ((-off) >>> 0)) { w32(p + 4, (size + off) >>> 0); r[0] = 0; return; }
+      if (wh === 1) {
+        const pos = u32(p + 4);
+        if (off === 0) { r[0] = pos; return; }
+        const t = (pos + off) | 0;
+        if (t >= 0 && size > (t >>> 0)) { w32(p + 4, t >>> 0); r[0] = 0; return; }
+      }
+      r[0] = 1;
+    };
+  }
+
   // ---------------- install (optionally with whole-memory verification) ----------------
-  const RET = { _ZN16CGxZeroEffectPZD19DoEffect_FLIP_LR_16EP10CGxPZxZerot13tagEffectTypeP6CGxMPLPsS5_: 1, _Z12Gcx_MM_Allocj: 1, _ZN14CGxFACharCache8findCharEPKci: 1, _ZN14CGxFACharCache7addCharEPKci: 1 };
+  const RET = { _ZN9CGxStream15GetMemoryBufferEj: 1, _ZN9CGxStream7ReadMemEPvS0_j: 1, _ZN9CGxStream7SeekMemEPvli: 1, _ZN16CGxZeroEffectPZD19DoEffect_FLIP_LR_16EP10CGxPZxZerot13tagEffectTypeP6CGxMPLPsS5_: 1, _Z12Gcx_MM_Allocj: 1, _ZN14CGxFACharCache8findCharEPKci: 1, _ZN14CGxFACharCache7addCharEPKci: 1 };
   const stackLo = vm.stackTop - (2 << 20);
   // REGION[name](args) -> [start, length] of the memory the function may write (others are compared fully)
   const REGION = {
+    _ZN9CGxStream15GetMemoryBufferEj: a => { const p = u32(a[0] >>> 0); return [p, 12]; },
+    _ZN9CGxStream7SeekMemEPvli: a => [a[0] >>> 0, 12],
+    _ZN9CGxStream7ReadMemEPvS0_j: a => { const p = a[0] >>> 0, d = a[1] >>> 0, n = a[2] >>> 0; const lo = Math.min(p, d), hi = Math.max(p + 12, d + n); return hi - lo < (1 << 22) ? [lo, hi - lo] : [d, n]; },
     _ZN14CGxFACharCache8findCharEPKci: () => [0, 0],
     _ZN14CGxFACharCache7addCharEPKci: () => [0, 0],
     _Z17DrawOP_BLEND16_16PtS_iiiiii: a => { const h = a[3] | 0, w = a[2] | 0, dp = a[4] | 0; return h > 0 && w > 0 ? [a[0] >>> 0, 2 * ((h - 1) * dp + w)] : [a[0] >>> 0, 0]; },
   };
+  const EXTRA = { _ZN9CGxStream7ReadMemEPvS0_j: a => [a[0] >>> 0, 12] };
   const verifyWrap = (name, addr, hle, nargs) => () => {
     const regs = r.slice(), args = vm.args(nargs);
     const reg = REGION[name] ? REGION[name](args) : null;
     let lo = 0, hi = m8.length;
     if (reg) { lo = Math.max(0, Math.min(reg[0], reg[0] + reg[1])); hi = Math.min(m8.length, Math.max(reg[0], reg[0] + reg[1])); }
     const before = m8.slice(lo, hi);
+    const ex = EXTRA[name] ? EXTRA[name](args) : null, exB = ex && m8.slice(ex[0], ex[0] + ex[1]);
     hle();
-    const afterH = m8.slice(lo, hi), rH = r[0];
-    m8.set(before, lo); r.set(regs);
+    const afterH = m8.slice(lo, hi), rH = r[0], exH = ex && m8.slice(ex[0], ex[0] + ex[1]);
+    m8.set(before, lo); if (ex) m8.set(exB, ex[0]); r.set(regs);
     vm.hleAt[addr >> 1] = 0;
     let rO;
     try { rO = vm.call(addr | 1, args); } finally { vm.hleAt[addr >> 1] = 1; }
@@ -527,14 +575,15 @@ function installPerfHLE(vm, opts = {}) {
       if (!reg && i >= stackLo && i < vm.stubBase) continue;
       if (m8[i] !== afterH[i - lo]) { if (first < 0) first = i; bad++; }
     }
+    if (ex) for (let i = 0; i < ex[1]; i++) if (m8[ex[0] + i] !== exH[i]) { if (first < 0) first = ex[0] + i; bad++; }
     stats.verified[name] = (stats.verified[name] || 0) + 1;
     if (bad || ((opts.checkRet || RET[name]) && (rO | 0) !== (rH | 0))) {
       stats.mismatches[name] = (stats.mismatches[name] || 0) + 1;
-      if (opts.log) opts.log(name + ' mismatch bytes=' + bad + ' first=0x' + (first >>> 0).toString(16) + ' ret ' + rO + '/' + rH);
+      if (opts.log) opts.log('sp=0x' + (regs[13] >>> 0).toString(16) + ' a=' + args.map(x => (x >>> 0).toString(16)) + ' ' + name + ' mismatch bytes=' + bad + ' first=0x' + (first >>> 0).toString(16) + ' ret ' + rO + '/' + rH);
     }
     r.set(regs); r[0] = rO;
   };
-  const NARGS = { _ZN16CGxZeroEffectPZD19DoEffect_FLIP_LR_16EP10CGxPZxZerot13tagEffectTypeP6CGxMPLPsS5_: 6, _ZN8CEmitter8DrawLineEiiii: 5, _Z12Gcx_MM_Allocj: 1, _Z17DrawOP_BLEND16_16PtS_iiiiii: 8, _ZN14CGxFACharCache8findCharEPKci: 3, _ZN14CGxFACharCache7addCharEPKci: 3 };
+  const NARGS = { _ZN9CGxStream15GetMemoryBufferEj: 2, _ZN9CGxStream7ReadMemEPvS0_j: 3, _ZN9CGxStream7SeekMemEPvli: 3, _ZN16CGxZeroEffectPZD19DoEffect_FLIP_LR_16EP10CGxPZxZerot13tagEffectTypeP6CGxMPLPsS5_: 6, _ZN8CEmitter8DrawLineEiiii: 5, _Z12Gcx_MM_Allocj: 1, _Z17DrawOP_BLEND16_16PtS_iiiiii: 8, _ZN14CGxFACharCache8findCharEPKci: 3, _ZN14CGxFACharCache7addCharEPKci: 3 };
   for (const [name, f] of Object.entries(fns)) {
     if (opts.only && !opts.only.test(name)) continue;
     const a = name.startsWith('rt:') ? RT[name.slice(3)] : S(name); if (a === undefined) continue;

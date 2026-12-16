@@ -193,14 +193,31 @@ function openZip(buf) {
 const audio = {
   ctx: null, gain: null, cache: new Map(), bgm: null, bgmId: -1, bgmArgs: null, muted: false, vol: 1, failed: false,
   unlock() { try { if (!this.ctx) { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); this.gain = this.ctx.createGain(); this.gain.connect(this.ctx.destination); this.gain.gain.value = this.muted ? 0 : this.vol; } if (this.ctx.state !== 'running') this.ctx.resume(); } catch (e) {} },
+  // Decoded sound is large (a 45 s BGM is ~17 MB as float PCM), so keep at most ~48 MB decoded and drop the
+  // least recently used sounds (never the BGM that is playing). Dropped sounds are decoded again when needed.
+  budget: 48e6, used: 0, sizes: new Map(),
   buf(id) {
-    if (!this.cache.has(id)) this.cache.set(id, (async () => {
+    let p = this.cache.get(id);
+    if (p) { this.cache.delete(id); this.cache.set(id, p); return p; }
+    p = (async () => {
       const path = SOUND[id]; if (!path || !this.ctx || !zip) return null;
       const data = zip.read(path); if (!data) return null;
-      try { return await this.ctx.decodeAudioData(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)); }
+      try {
+        const b = await this.ctx.decodeAudioData(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
+        if (this.cache.get(id) === p) { const n = b.length * b.numberOfChannels * 4; this.sizes.set(id, n); this.used += n; this.trim(id); }
+        return b;
+      }
       catch (e) { if (!this.failed) { this.failed = true; toast('이 iOS 버전에서는 게임 효과음(OGG)을 재생할 수 없어요. iOS 18.4 이상에서 소리가 나요.', 5000); } return null; }
-    })());
-    return this.cache.get(id);
+    })();
+    this.cache.set(id, p);
+    return p;
+  },
+  trim(keep) {
+    for (const k of [...this.cache.keys()]) {
+      if (this.used <= this.budget) break;
+      if (k === keep || k === this.bgmId || !this.sizes.has(k)) continue;
+      this.used -= this.sizes.get(k); this.sizes.delete(k); this.cache.delete(k);
+    }
   },
   async play(id, vol, loop) {
     if (!this.ctx) return;
@@ -214,6 +231,7 @@ const audio = {
     // only the latest BGM request may start (a decode can finish after a newer request or a stop)
     if (isBgm && (seq !== this.bgmSeq || this.bgmId !== id)) return;
     const s = this.ctx.createBufferSource(); s.buffer = b; s.loop = isBgm && !!loop; s.connect(this.gain);
+    s.addEventListener('ended', () => { try { s.disconnect(); } catch (e) {} });
     if (isBgm) { this.stopSources(); this.bgmSrc.add(s); s.onended = () => this.bgmSrc.delete(s); this.bgm = s; }
     s.start();
   },
