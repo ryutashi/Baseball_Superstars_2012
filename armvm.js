@@ -237,6 +237,7 @@ P.pltTarget = function (stub, lr) {
           const n2 = (toThumb ? 0xd000 : 0xc000) | (j1 << 13) | (j2 << 11) | ((noff >> 1) & (toThumb ? 0x7ff : 0x7fe));
           m8[site] = n1; m8[site + 1] = n1 >> 8; m8[site + 2] = n2; m8[site + 3] = n2 >> 8;
           this.pltPatched++;
+          if (this.jit) this.jit.invalidate(site);
         }
       }
     }
@@ -293,6 +294,8 @@ P.run = function () {
   let pc = r[15] >>> 0, thumb = this.thumb, chk = true, it = this.it | 0;
   let count = 0; const limit = this.stepLimit || Infinity;
   const STUB_BASE = this.stubBase, STUB_END = this.stubEnd, RET_MAGIC = this.retMagic;
+  const jitc = this.jit && limit === Infinity && !this.jitOff ? this.jit : null;
+  const jt = jitc ? jitc.t : null, jfn = jitc ? jitc.fns : null, JEND = jitc ? jitc.end : 0, JHOT = jitc ? jitc.HOT : 0;
   const rd32 = a => (a & 3) ? (m8[a] | m8[a + 1] << 8 | m8[a + 2] << 16 | m8[a + 3] << 24) : m32[a >> 2];
   const wr32 = (a, v) => { if (a & 3) { m8[a] = v; m8[a + 1] = v >> 8; m8[a + 2] = v >> 16; m8[a + 3] = v >> 24; } else m32[a >> 2] = v; };
   const rdu16 = a => (a & 1) ? (m8[a] | m8[a + 1] << 8) : m16[a >> 1];
@@ -608,6 +611,19 @@ P.run = function () {
       }
     }
     /* ======================= Thumb state ======================= */
+    if (jt !== null && it === 0 && pc < JEND) {
+      const j = jt[pc >> 1];
+      if (j > 0) {
+        count--;
+        self.N = N; self.Z = Z; self.C = C; self.V = V;
+        const nx = jfn[j](pc);
+        N = self.N; Z = self.Z; C = self.C; V = self.V; count += self.jn;
+        pc = (nx & ~1) >>> 0; thumb = nx & 1; if (self.jk) chk = true;
+        continue;
+      }
+      if (j > -JHOT) jt[pc >> 1] = j - 1;
+      else if (j === -JHOT) { jitc.compileAt(pc); continue; }
+    }
     const op = m16[pc >> 1];
     let inIT = 0;
     if (it) {

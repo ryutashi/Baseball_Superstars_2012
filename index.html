@@ -112,6 +112,8 @@
 <script src="mathhle.js"></script>
 <script src="perfhle.js"></script>
 <script src="fixhle.js"></script>
+<script src="jit.js"></script>
+<script src="zipread.js"></script>
 <script>
 {
 const $ = id => document.getElementById(id);
@@ -161,33 +163,6 @@ const saves = {
   },
 };
 try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) {}
-
-/* ---------- APK (zip) reader: central directory + synchronous inflate on demand ---------- */
-function openZip(buf) {
-  const u8 = new Uint8Array(buf), dv = new DataView(buf);
-  let eocd = -1;
-  for (let i = u8.length - 22; i >= Math.max(0, u8.length - 65557); i--) if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
-  if (eocd < 0) throw new Error('APK(zip) 파일이 아니에요.');
-  const n = dv.getUint16(eocd + 10, true); let p = dv.getUint32(eocd + 16, true);
-  const entries = new Map(), td = new TextDecoder();
-  for (let i = 0; i < n; i++) {
-    if (dv.getUint32(p, true) !== 0x02014b50) throw new Error('APK 목차가 손상됐어요.');
-    const method = dv.getUint16(p + 10, true), csize = dv.getUint32(p + 20, true), size = dv.getUint32(p + 24, true);
-    const nl = dv.getUint16(p + 28, true), el = dv.getUint16(p + 30, true), cl = dv.getUint16(p + 32, true), lho = dv.getUint32(p + 42, true);
-    const name = td.decode(u8.subarray(p + 46, p + 46 + nl));
-    entries.set(name, { method, csize, size, lho });
-    p += 46 + nl + el + cl;
-  }
-  const read = name => {
-    const e = entries.get(name); if (!e) return null;
-    const q = e.lho + 30 + dv.getUint16(e.lho + 26, true) + dv.getUint16(e.lho + 28, true);
-    const raw = u8.subarray(q, q + e.csize);
-    if (e.method === 0) return raw.slice();
-    if (e.method === 8) return fflate.inflateSync(raw, { out: new Uint8Array(e.size) });
-    throw new Error('지원하지 않는 압축 방식: ' + name);
-  };
-  return { entries, read, has: n => entries.has(n), size: n => { const e = entries.get(n); return e ? e.size : 0; } };
-}
 
 /* ---------- audio ---------- */
 const audio = {
@@ -340,6 +315,7 @@ function draw() {
 function loop(t) {
   if (!running) return;
   raf = requestAnimationFrame(loop);
+  if (game.worker) { afterFrame(); if (game.pending) { const b = game.pending; game.pending = null; try { gfx.put(b, 0); } catch (e) {} game.worker.postMessage({ type: 'buf', buf: b }, [b]); } return; }
   const interval = 1000 / Math.max(1, Math.min(60, game.fps || 14));
   const dt = Math.min(t - last, 250); last = t; acc += dt;
   let n = 0;
@@ -362,6 +338,7 @@ function afterFrame() {
 }
 function crash(e) {
   console.error(e);
+  if (game && game.worker) game.halt();
   running = false; fatal = true; cancelAnimationFrame(raf); audio.stop();
   showOverlay('오류가 났어요', '실행 중 오류: ' + (e && e.message || e) + '\n\n게임 안에서 저장한 진행 상황은 남아 있어요. 처음 화면으로 돌아가 다시 시작해 주세요.');
 }
@@ -369,6 +346,7 @@ function showOverlay(title, msg) { $('ovTitle').textContent = title; $('msg').te
 let clet = 'running', resumeBgm = null;
 function pause() {
   running = false; cancelAnimationFrame(raf);
+  if (game && game.worker) game.halt();
   if (game && clet === 'running' && !fatal) {          // Activity.onPause -> NativePauseClet
     resumeBgm = audio.bgmId >= 0 ? audio.bgmArgs : null;
     try { game.pause(); clet = 'paused'; } catch (e) { crash(e); }
@@ -385,6 +363,7 @@ function resume() {
     resumeBgm = null;
   }
   running = true; last = performance.now(); acc = 0; raf = requestAnimationFrame(loop);
+  if (game.worker) game.run();
 }
 
 /* ---------- input: single pointer like MotionEvent of the first finger ---------- */
@@ -520,6 +499,58 @@ const getLang = () => { try { const v = localStorage.getItem('bs.lang'); return 
 $('lang').value = getLang();
 $('lang').addEventListener('change', e => { try { localStorage.setItem('bs.lang', e.target.value); } catch (_) {} });
 
+/* ---------- game thread ----------
+   With Web Worker + OffscreenCanvas (iOS 16.4+), the game runs on its own thread (gameworker.js) and this
+   page only draws, plays sound and passes input. Otherwise (or with ?noworker) it runs here as before. */
+function startWorker(blob, files, opts) {
+  return new Promise((resolve, reject) => {
+    let w;
+    try { w = new Worker('gameworker.js'); } catch (e) { reject(e); return; }
+    const send = (m, tr) => w.postMessage(m, tr || []);
+    const g = {
+      worker: w, booted: true, fps: 14, pending: null, numberInputed: '', textInputed: '', maxNumber: 0, maxText: 0, sensor: null,
+      touch: (a, x, y) => send({ type: 'touch', a, x, y }), back: () => send({ type: 'back' }),
+      orientation: (a, p, r) => send({ type: 'orient', a, p, r }),
+      pause: () => send({ type: 'pause' }), resume: () => send({ type: 'resume' }),
+      run: () => send({ type: 'run' }), halt: () => send({ type: 'halt' }),
+      numberDone: v => send({ type: 'inputDone', kind: 'number', v }), textDone: v => send({ type: 'inputDone', kind: 'text', v }),
+      stats: () => new Promise(res => { const id = Math.random(); g.wait.set(id, res); send({ type: 'stats', id }); }), wait: new Map(),
+    };
+    let ready = false;
+    w.onmessage = ev => {
+      const m = ev.data;
+      switch (m.type) {
+        case 'ready': ready = true; resolve(g); break;
+        case 'bootFail': w.terminate(); reject(new Error(m.message)); break;
+        case 'frame':
+          if (g.pending) send({ type: 'buf', buf: g.pending }, [g.pending]);
+          g.pending = m.buf;
+          if (perf.on) perfAdd(m.work, m.n);
+          break;
+        case 'tick': if (perf.on) perfAdd(m.work, m.n); break;
+        case 'snd': audio.play(m.id, m.vol, m.loop); break;
+        case 'save': saves.save(m.k, m.d); break;
+        case 'input':
+          if (m.kind === 'number') { g.numberInputed = m.value; g.maxNumber = m.max; } else { g.textInputed = m.value; g.maxText = m.max; }
+          openInput(m.kind); break;
+        case 'iap': pendingIAP = true; break;
+        case 'sensor': onSensor(m.enabled); break;
+        case 'exit': pause(); fatal = true; showOverlay('게임 종료', '게임을 종료했어요. 처음 화면으로 돌아가서 다시 시작할 수 있어요.'); break;
+        case 'crash': { const e = new Error(m.message); e.stack = m.stack; crash(e); break; }
+        case 'stats': { const r = g.wait.get(m.id); g.wait.delete(m.id); if (r) r(m.v); break; }
+      }
+    };
+    w.onerror = e => { if (!ready) { w.terminate(); reject(new Error(e.message || 'worker error')); } else crash(new Error(e.message || 'worker error')); };
+    send({ type: 'boot', blob, files, opts: opts, jit: !/[?&]nojit\b/.test(location.search), bonus: bonusOn() });
+  });
+}
+function perfAdd(work, n) {
+  const t = performance.now();
+  perf.work += work; perf.n += n;
+  if (!perf.t0) perf.t0 = t;
+  if (t - perf.t0 > 1000) { $('perf').textContent = (perf.n * 1000 / (t - perf.t0)).toFixed(1) + ' fps · ' + (perf.work / Math.max(1, perf.n)).toFixed(1) + ' ms/프레임 (게임 스레드)'; perf.t0 = t; perf.n = 0; perf.work = 0; }
+}
+
 /* ---------- boot ---------- */
 async function boot(blob) {
   try {
@@ -538,6 +569,14 @@ async function boot(blob) {
     prog(0.5); status('저장 데이터 불러오는 중…');
     const files = await saves.loadAll();
     prog(0.7); status('게임 시작 중…'); await new Promise(r => setTimeout(r, 20));
+    const common = { certHash, company: 5, language: getLang(), localeId: LANGS[getLang()], longEvents: true, versionName: '1.3.2', versionCode: 132001, memSize: 160 << 20,
+      fontFamily: '-apple-system, "Apple SD Gothic Neo", "Helvetica Neue", sans-serif' };
+    game = null;
+    if (!/[?&]noworker\b/.test(location.search) && typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined') {
+      try { game = await startWorker(blob, files, common); bonus = { set enabled(v) { game.worker.postMessage({ type: 'bonus', on: v }); } }; }
+      catch (e) { console.warn('worker mode unavailable, running on the page:', e); game = null; }
+    }
+    if (!game) {
     game = new BBGame({
       so, saves: files, certHash, company: 5, language: getLang(), localeId: LANGS[getLang()], longEvents: true, versionName: '1.3.2', versionCode: 132001, memSize: 160 << 20,
       fontFamily: '-apple-system, "Apple SD Gothic Neo", "Helvetica Neue", sans-serif',
@@ -558,9 +597,12 @@ async function boot(blob) {
     window.__math = installMathHLE(game.vm, {});
     window.__perf = installPerfHLE(game.vm, {});
     window.__fix = installFixHLE(game.vm, {});
+    // translate hot game code into JavaScript (add ?nojit to the address to turn it off)
+    if (!/[?&]nojit\b/.test(location.search)) { try { window.__jit = installJIT(game.vm, {}); } catch (e) { console.warn('jit', e); } }
     bonus = installMyBonus(game.vm, { enabled: bonusOn() });
-    window.__bs = { game, blit, bonus };
     game.boot(800, 480);
+    }
+    window.__bs = { game, blit, bonus };
     prog(null); status('');
     $('start').style.display = 'none'; $('game').style.display = 'block'; layout();
     try { await idb.set('apk', blob); } catch (e) {}
