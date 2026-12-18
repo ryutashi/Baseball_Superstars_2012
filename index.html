@@ -15,6 +15,9 @@
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  /* no text selection, copy/paste bar or long-press menu anywhere except real text fields */
+  html, body, #game, canvas, button, img { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  input, textarea { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
   html, body { margin: 0; height: 100%; background: #000; color: #e8eef7; font: 16px/1.5 -apple-system, system-ui, "Apple SD Gothic Neo", sans-serif; overflow: hidden; overscroll-behavior: none; }
   #start { position: fixed; inset: 0; overflow: auto; padding: max(24px, env(safe-area-inset-top)) 20px 32px; background: radial-gradient(120% 80% at 50% 0%, #17365e 0%, #0b1a2e 55%, #050b14 100%); }
   .card { max-width: 520px; margin: 0 auto; }
@@ -373,6 +376,9 @@ cv.addEventListener('pointerdown', e => { e.preventDefault(); audio.unlock(); if
 cv.addEventListener('pointermove', e => { if (e.pointerId !== activeId) return; e.preventDefault(); ev(2, ...toGame(e)); });
 const up = e => { if (e.pointerId !== activeId) return; activeId = null; ev(1, ...toGame(e)); };
 cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', up);
+const isField = t => t && t.closest && t.closest('input, textarea');
+for (const t of ['contextmenu', 'selectstart', 'dragstart']) document.addEventListener(t, e => { if (!isField(e.target)) e.preventDefault(); });
+document.addEventListener('selectionchange', () => { const a = document.activeElement; if (!isField(a)) { const sel = window.getSelection && window.getSelection(); if (sel && sel.rangeCount && !sel.isCollapsed) sel.removeAllRanges(); } });
 document.addEventListener('touchmove', e => { if ($('game').style.display === 'block' && !$('inputBox').contains(e.target)) e.preventDefault(); }, { passive: false });
 $('backBtn').addEventListener('click', () => { if (game && running) game.back(); });
 $('ovBack').addEventListener('click', () => { resume(); setTimeout(() => { if (game && running) game.back(); }, 80); });
